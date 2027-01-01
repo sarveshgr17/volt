@@ -191,7 +191,7 @@ function SettingsModalContent({
     const maxUploadSizeMb = parseStrictInt(
       draft.max_upload_size_mb,
       1,
-      100,
+      10,
       'Max PDF Upload Size (MB)',
     );
     if (typeof maxUploadSizeMb === 'string') {
@@ -439,14 +439,14 @@ function SettingsModalContent({
                   id="setting-max-upload-mb"
                   type="number"
                   min={1}
-                  max={100}
+                  max={10}
                   step={1}
                   value={draft.max_upload_size_mb}
                   disabled={saving}
                   onChange={(e) => updateDraftField('max_upload_size_mb', e.target.value)}
                   className="mt-1.5 w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-sm tabular-nums text-slate-900 focus:border-sky-600 focus:outline-none focus:ring-2 focus:ring-sky-600/20"
                 />
-                <p className="mt-1 text-xs text-slate-500">Integer 1 to 100 MB.</p>
+                <p className="mt-1 text-xs text-slate-500">Integer 1 to 10 MB.</p>
               </div>
 
               <div>

@@ -74,7 +74,7 @@ describe('V1.1 PO money calculation engine (decimal strings & BigInt)', () => {
     expect(hugeTotals.subtotalCents).toBe(10_000_000_000_000_000n);
     expect(hugeTotals.totalCents).toBe(10_000_000_000_000_500n);
 
-    // Public calculation converting back to SQLite number rejects unsafe JS integer overflow cleanly
+    // Reject amounts outside the safe JSON integer range.
     expect(() =>
       calculatePurchaseOrderAmounts({
         tax_amount: '0.00',

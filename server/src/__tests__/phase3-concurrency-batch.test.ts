@@ -1,5 +1,5 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { testDatabaseUrl } from './postgres.js';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import {
   BatchCreateRunsResponseSchema,
@@ -17,19 +17,12 @@ import type { GeminiTextClient } from '../services/gemini-client.js';
 
 const FIXED_AS_OF = '2026-11-28';
 const runningServers: StartedServer[] = [];
-const tempDirs: string[] = [];
 
 afterEach(async () => {
   while (runningServers.length > 0) {
     const srv = runningServers.pop();
     if (srv) {
       await srv.close();
-    }
-  }
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) {
-      rmSync(dir, { recursive: true, force: true });
     }
   }
 });
@@ -84,9 +77,6 @@ function extractInlinePdfBase64(contents: unknown): string | null {
 
 describe('Phase 3 two-lane pipeline concurrency and batch invoice upload', () => {
   it('executes extraction calls concurrently across parallel workers on POST /api/runs/batch', async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), 'volt-phase3-parallel-'));
-    tempDirs.push(dir);
-    const uploadDir = path.join(dir, 'uploads');
 
     const pdfA = await createUniqueSyntheticPdf('batch-a');
     const pdfB = await createUniqueSyntheticPdf('batch-b');
@@ -127,8 +117,7 @@ describe('Phase 3 two-lane pipeline concurrency and batch invoice upload', () =>
       host: '127.0.0.1',
       rawEnv: {
         NODE_ENV: 'test',
-        DATABASE_PATH: path.join(dir, 'test.db'),
-        UPLOAD_DIR: uploadDir,
+        DATABASE_URL: await testDatabaseUrl(),
         GEMINI_API_KEY: 'mock-test-key',
         DEMO_MODE: 'true',
       },
@@ -156,15 +145,12 @@ describe('Phase 3 two-lane pipeline concurrency and batch invoice upload', () =>
 
     expect(maxObservedInFlight).toBeGreaterThanOrEqual(2);
     for (const run of body.runs) {
-      const completed = getRunById(srv.db, run.id);
+      const completed = await getRunById(srv.db, run.id);
       expect(completed?.status).toBe('completed');
     }
   });
 
   it('serializes PO ledger mutations atomically across concurrent runs for Scenarios 4a, 4b, 4c', async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), 'volt-phase3-ledger-'));
-    tempDirs.push(dir);
-    const uploadDir = path.join(dir, 'uploads');
 
     const groundTruth = GroundTruthEntrySchema.array().parse(
       JSON.parse(
@@ -231,8 +217,7 @@ describe('Phase 3 two-lane pipeline concurrency and batch invoice upload', () =>
       host: '127.0.0.1',
       rawEnv: {
         NODE_ENV: 'test',
-        DATABASE_PATH: path.join(dir, 'test.db'),
-        UPLOAD_DIR: uploadDir,
+        DATABASE_URL: await testDatabaseUrl(),
         GEMINI_API_KEY: 'mock-test-key',
         DEMO_MODE: 'true',
       },
@@ -243,22 +228,9 @@ describe('Phase 3 two-lane pipeline concurrency and batch invoice upload', () =>
     });
     runningServers.push(srv);
 
-    const waitUntilRunCompleted = (runId: string): Promise<void> => {
-      if (getRunById(srv.db, runId)?.status === 'completed') {
-        return Promise.resolve();
-      }
-      return new Promise((resolve) => {
-        const unsubscribe = srv.eventBus.subscribe(runId, (ev) => {
-          if (ev.type === 'run_completed' || getRunById(srv.db, runId)?.status === 'completed') {
-            unsubscribe();
-            resolve();
-          }
-        });
-        if (getRunById(srv.db, runId)?.status === 'completed') {
-          unsubscribe();
-          resolve();
-        }
-      });
+    const waitUntilRunCompleted = async (runId: string) => {
+      const response = await fetch(srv.baseUrl + '/api/runs/' + runId + '/events');
+      expect(await response.text()).toContain('event: run_completed');
     };
 
     const form = new FormData();
@@ -304,7 +276,7 @@ describe('Phase 3 two-lane pipeline concurrency and batch invoice upload', () =>
       release4cExtraction();
     }
 
-    const finalRuns = body.runs.map((r) => getRunById(srv.db, r.id));
+    const finalRuns = await Promise.all(body.runs.map((r) => getRunById(srv.db, r.id)));
     for (const r of finalRuns) {
       expect(r?.status).toBe('completed');
     }
@@ -321,30 +293,26 @@ describe('Phase 3 two-lane pipeline concurrency and batch invoice upload', () =>
     expect(run4a?.decision).toBe('Approve');
     expect(run4c?.decision).toBe('Flag for review');
 
-    const po1004 = getPurchaseOrderWithBalanceById(srv.db, 'PO-2026-1004');
+    const po1004 = await getPurchaseOrderWithBalanceById(srv.db, 'PO-2026-1004');
     expect(po1004?.billed_cents).toBe(750_000);
     expect(po1004?.remaining_balance_cents).toBe(250_000);
   });
 
   it('rejects empty batches, >15 files, and mixed valid/invalid files atomically with zero orphan DB rows or disk files', async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), 'volt-phase3-validate-'));
-    tempDirs.push(dir);
-    const uploadDir = path.join(dir, 'uploads');
 
     const srv = await startServer({
       port: 0,
       host: '127.0.0.1',
       rawEnv: {
         NODE_ENV: 'test',
-        DATABASE_PATH: path.join(dir, 'test.db'),
-        UPLOAD_DIR: uploadDir,
+        DATABASE_URL: await testDatabaseUrl(),
         DEMO_MODE: 'true',
       },
     });
     runningServers.push(srv);
 
     const validPdf = await createUniqueSyntheticPdf('valid-batch-file');
-    const baselineRunsCount = countRuns(srv.db);
+    const baselineRunsCount = await countRuns(srv.db);
 
     // 1. 0 files -> 400
     const emptyForm = new FormData();
@@ -353,8 +321,8 @@ describe('Phase 3 two-lane pipeline concurrency and batch invoice upload', () =>
       body: emptyForm,
     });
     expect(emptyRes.status).toBe(400);
-    expect(countRuns(srv.db)).toBe(baselineRunsCount);
-    expect(readdirSync(uploadDir)).toHaveLength(0);
+    expect(await countRuns(srv.db)).toBe(baselineRunsCount);
+    expect((await srv.db.query('SELECT id FROM uploaded_files')).rowCount).toBe(0);
 
     // 2. >15 files -> 400 with full temp cleanup
     const overLimitForm = new FormData();
@@ -370,10 +338,10 @@ describe('Phase 3 two-lane pipeline concurrency and batch invoice upload', () =>
       body: overLimitForm,
     });
     expect(overLimitRes.status).toBe(400);
-    expect(countRuns(srv.db)).toBe(baselineRunsCount);
-    expect(readdirSync(uploadDir)).toHaveLength(0);
+    expect(await countRuns(srv.db)).toBe(baselineRunsCount);
+    expect((await srv.db.query('SELECT id FROM uploaded_files')).rowCount).toBe(0);
 
-    // 3. 2 valid PDFs + 1 disguised non-PDF (invalid %PDF- magic bytes) -> 400 and 0 leftover files
+    // 3. 2 valid PDFs + 1 disguised non-PDF (invalid %PDF- magic bytes) -> 415 and 0 stored files
     const mixedMagicForm = new FormData();
     mixedMagicForm.append(
       'files',
@@ -394,11 +362,11 @@ describe('Phase 3 two-lane pipeline concurrency and batch invoice upload', () =>
       method: 'POST',
       body: mixedMagicForm,
     });
-    expect(mixedMagicRes.status).toBe(400);
-    expect(countRuns(srv.db)).toBe(baselineRunsCount);
-    expect(readdirSync(uploadDir)).toHaveLength(0);
+    expect(mixedMagicRes.status).toBe(415);
+    expect(await countRuns(srv.db)).toBe(baselineRunsCount);
+    expect((await srv.db.query('SELECT id FROM uploaded_files')).rowCount).toBe(0);
 
-    // 4. 2 valid PDFs + 1 wrong extension/MIME (.txt) -> 400 and 0 leftover files
+    // 4. 2 valid PDFs + 1 wrong extension/MIME (.txt) -> 415 and 0 stored files
     const mixedExtForm = new FormData();
     mixedExtForm.append(
       'files',
@@ -414,8 +382,8 @@ describe('Phase 3 two-lane pipeline concurrency and batch invoice upload', () =>
       method: 'POST',
       body: mixedExtForm,
     });
-    expect(mixedExtRes.status).toBe(400);
-    expect(countRuns(srv.db)).toBe(baselineRunsCount);
-    expect(readdirSync(uploadDir)).toHaveLength(0);
+    expect(mixedExtRes.status).toBe(415);
+    expect(await countRuns(srv.db)).toBe(baselineRunsCount);
+    expect((await srv.db.query('SELECT id FROM uploaded_files')).rowCount).toBe(0);
   });
 });

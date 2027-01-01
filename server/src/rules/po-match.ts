@@ -8,7 +8,7 @@ import {
 } from '@volt/shared';
 import { canonicalAlnum } from './normalisation.js';
 
-function lookupPo(
+export function lookupPo(
   poReferenceNorm: string,
   purchaseOrders: ReadonlyArray<PurchaseOrder>,
 ): PurchaseOrder | null {

@@ -71,7 +71,7 @@ function AddPurchaseOrderModalContent({
     null,
   );
 
-  const [draft, setDraft] = useState<PurchaseOrderExtractionDraft | null>(null);
+  const [draft, setDraft] = useState<(PurchaseOrderExtractionDraft & { uploaded_file_id: string }) | null>(null);
   const [form, setForm] = useState<PoReviewFormState | null>(null);
   const [vendors, setVendors] = useState<Vendor[]>([]);
   const [vendorsError, setVendorsError] = useState<string | null>(null);
@@ -137,7 +137,7 @@ function AddPurchaseOrderModalContent({
       abortRef.current = null;
       setExtracting(false);
       setUploadPct(100);
-      setDraft(response.draft);
+      setDraft({ ...response.draft, uploaded_file_id: response.uploaded_file_id });
       setForm(createPoReviewFormState(response.draft));
     } catch (err) {
       abortRef.current = null;
@@ -209,7 +209,7 @@ function AddPurchaseOrderModalContent({
 
     setSaving(true);
     try {
-      const result = await createPurchaseOrder(built.payload);
+      const result = await createPurchaseOrder({ ...built.payload, uploaded_file_id: draft?.uploaded_file_id });
       onCreated(result.purchase_order);
       onClose();
     } catch (err) {

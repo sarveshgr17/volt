@@ -1,75 +1,21 @@
-import {
-  StageLogRecordSchema,
-  type StageLogRecord,
-  type StageName,
-} from '@volt/shared';
-import type { SqliteDb } from './connection.js';
+import { StageLogRecordSchema, type StageLogRecord, type StageName } from '@volt/shared';
+import { OWNER_ID, type Database } from './connection.js';
 
-interface StageLogRow {
-  id: number;
-  run_id: string;
-  stage: string;
-  status: string;
-  input: string | null;
-  output: string | null;
-  error: string | null;
-  started_at: string;
-  ended_at: string | null;
-  duration_ms: number | null;
-}
-
-function mapStageLogRow(row: StageLogRow): StageLogRecord {
-  return StageLogRecordSchema.parse({
-    id: row.id,
-    run_id: row.run_id,
-    stage: row.stage,
-    status: row.status,
-    input: row.input !== null ? (JSON.parse(row.input) as Record<string, unknown>) : null,
-    output: row.output !== null ? (JSON.parse(row.output) as Record<string, unknown>) : null,
-    error: row.error,
-    started_at: row.started_at,
-    ended_at: row.ended_at,
-    duration_ms: row.duration_ms,
-  });
-}
-
-/**
- * Record a stage transitioning to running state.
- */
-export function upsertStageRunning(
-  db: SqliteDb,
+export async function upsertStageRunning(
+  db: Database,
   runId: string,
   stage: StageName,
   inputSnapshot: Record<string, unknown> | null,
   startedAt: string,
-): StageLogRecord {
-  db.prepare(
-    `INSERT INTO stage_logs (run_id, stage, status, input, output, error, started_at, ended_at, duration_ms)
-     VALUES (?, ?, 'running', ?, NULL, NULL, ?, NULL, NULL)
-     ON CONFLICT(run_id, stage) DO UPDATE SET
-       status = 'running',
-       input = excluded.input,
-       output = NULL,
-       error = NULL,
-       started_at = excluded.started_at,
-       ended_at = NULL,
-       duration_ms = NULL`,
-  ).run(
-    runId,
-    stage,
-    inputSnapshot !== null ? JSON.stringify(inputSnapshot) : null,
-    startedAt,
+): Promise<StageLogRecord> {
+  const { rows } = await db.query(
+    `INSERT INTO stage_logs(owner_id,run_id,stage,status,input,started_at)
+     VALUES ($1,$2,$3,'running',$4,$5)
+     ON CONFLICT(owner_id,run_id,stage) DO UPDATE SET input=excluded.input, started_at=excluded.started_at
+     WHERE stage_logs.status='running' RETURNING *`,
+    [OWNER_ID, runId, stage, inputSnapshot, startedAt],
   );
-
-  const row = db
-    .prepare('SELECT * FROM stage_logs WHERE run_id = ? AND stage = ?')
-    .get(runId, stage) as StageLogRow | undefined;
-
-  if (!row) {
-    throw new Error(`Stage log missing after upsert (${runId}, ${stage})`);
-  }
-
-  return mapStageLogRow(row);
+  return StageLogRecordSchema.parse(rows[0]);
 }
 
 export interface CompleteStageLogParams {
@@ -79,87 +25,50 @@ export interface CompleteStageLogParams {
   output: Record<string, unknown> | null;
   error: string | null;
   endedAt: string;
-  durationMs: number;
+  durationMs: number | null;
 }
 
-/**
- * Finalize a running stage log row with output, error, and timing.
- */
-export function completeStageLog(
-  db: SqliteDb,
+export async function completeStageLog(
+  db: Database,
   params: CompleteStageLogParams,
-): StageLogRecord {
-  const info = db
-    .prepare(
-      `UPDATE stage_logs
-       SET status = ?,
-           output = ?,
-           error = ?,
-           ended_at = ?,
-           duration_ms = ?
-       WHERE run_id = ? AND stage = ?`,
-    )
-    .run(
+): Promise<StageLogRecord> {
+  const { rows } = await db.query(
+    `UPDATE stage_logs SET status=$4,output=$5,error=$6,ended_at=$7,duration_ms=$8
+     WHERE owner_id=$1 AND run_id=$2 AND stage=$3 AND status='running' RETURNING *`,
+    [
+      OWNER_ID,
+      params.runId,
+      params.stage,
       params.status,
-      params.output !== null ? JSON.stringify(params.output) : null,
+      params.output,
       params.error,
       params.endedAt,
       params.durationMs,
-      params.runId,
-      params.stage,
-    );
-
-  if (info.changes === 0) {
-    throw new Error(`Cannot complete missing stage log (${params.runId}, ${params.stage})`);
-  }
-
-  const row = db
-    .prepare('SELECT * FROM stage_logs WHERE run_id = ? AND stage = ?')
-    .get(params.runId, params.stage) as StageLogRow | undefined;
-
-  if (!row) {
-    throw new Error(`Stage log missing after completion (${params.runId}, ${params.stage})`);
-  }
-
-  return mapStageLogRow(row);
+    ],
+  );
+  if (!rows[0]) throw new Error('Cannot complete missing or finished stage log');
+  return StageLogRecordSchema.parse(rows[0]);
 }
 
-/**
- * Insert skipped stage logs for remaining stages after a system failure.
- */
-export function markRemainingStagesSkipped(
-  db: SqliteDb,
+export async function markRemainingStagesSkipped(
+  db: Database,
   runId: string,
   stages: ReadonlyArray<StageName>,
   timestamp: string,
-): StageLogRecord[] {
-  const tx = db.transaction(() => {
-    const insertStmt = db.prepare(
-      `INSERT OR IGNORE INTO stage_logs (
-         run_id, stage, status, input, output, error, started_at, ended_at, duration_ms
-       ) VALUES (?, ?, 'skipped', NULL, NULL, NULL, ?, ?, 0)`,
-    );
-
-    for (const stage of stages) {
-      insertStmt.run(runId, stage, timestamp, timestamp);
-    }
-
-    return listStageLogsByRunId(db, runId);
-  });
-
-  return tx();
+) {
+  await db.query(
+    `INSERT INTO stage_logs(owner_id,run_id,stage,status,started_at,ended_at,duration_ms)
+     SELECT $1,$2,stage,'skipped',$4,$4,0 FROM unnest($3::text[]) AS stage
+     ON CONFLICT DO NOTHING`,
+    [OWNER_ID, runId, stages, timestamp],
+  );
+  return await listStageLogsByRunId(db, runId);
 }
 
-/**
- * List all stage logs for a run in execution order.
- */
-export function listStageLogsByRunId(
-  db: SqliteDb,
-  runId: string,
-): StageLogRecord[] {
-  const rows = db
-    .prepare('SELECT * FROM stage_logs WHERE run_id = ? ORDER BY id ASC')
-    .all(runId) as StageLogRow[];
-
-  return rows.map(mapStageLogRow);
+export async function listStageLogsByRunId(db: Database, runId: string): Promise<StageLogRecord[]> {
+  const { rows } = await db.query(
+    'SELECT * FROM stage_logs WHERE owner_id=$1 AND run_id=$2 ORDER BY id',
+    [OWNER_ID, runId],
+  );
+  return StageLogRecordSchema.array().parse(rows);
 }

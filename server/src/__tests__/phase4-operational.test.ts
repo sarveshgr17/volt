@@ -1,5 +1,5 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { testDatabaseUrl } from './postgres.js';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { type CreateRunResponse } from '@volt/shared';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -12,7 +12,6 @@ import type { GeminiTextClient } from '../services/gemini-client.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const runningServers: StartedServer[] = [];
-const tempDirs: string[] = [];
 
 afterEach(async () => {
   while (runningServers.length > 0) {
@@ -21,18 +20,10 @@ afterEach(async () => {
       await srv.close();
     }
   }
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  }
 });
 
 describe('Phase 4 X-Request-Id correlation, structured JSON logging, and graceful shutdown', () => {
   it('propagates/generates X-Request-Id on 2xx/4xx responses and logs structured JSON without query strings', async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), 'volt-phase4-log-'));
-    tempDirs.push(dir);
     const logs: Array<Record<string, unknown>> = [];
 
     const srv = await startServer({
@@ -40,8 +31,7 @@ describe('Phase 4 X-Request-Id correlation, structured JSON logging, and gracefu
       host: '127.0.0.1',
       rawEnv: {
         NODE_ENV: 'test',
-        DATABASE_PATH: path.join(dir, 'test.db'),
-        UPLOAD_DIR: path.join(dir, 'uploads'),
+        DATABASE_URL: await testDatabaseUrl(),
         DEMO_MODE: 'true',
       },
       appOptions: {
@@ -130,10 +120,8 @@ describe('Phase 4 X-Request-Id correlation, structured JSON logging, and gracefu
     expect(httpErrors.some((entry) => entry.request_id === 'req-bad-json')).toBe(true);
   });
 
-  it('waits for in-flight runs during graceful close(), checkpoints SQLite WAL, and cleans up signal listeners idempotently', async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), 'volt-phase4-shutdown-'));
-    tempDirs.push(dir);
-    const dbPath = path.join(dir, 'graceful.db');
+  it('waits for in-flight runs during graceful close(), closes the PostgreSQL pool, and cleans up signal listeners idempotently', async () => {
+    const dbUrl = await testDatabaseUrl();
 
     const v1GroundTruth = JSON.parse(
       readFileSync(
@@ -173,8 +161,7 @@ describe('Phase 4 X-Request-Id correlation, structured JSON logging, and gracefu
       shutdownTimeoutMs: 5_000,
       rawEnv: {
         NODE_ENV: 'test',
-        DATABASE_PATH: dbPath,
-        UPLOAD_DIR: path.join(dir, 'uploads'),
+        DATABASE_URL: dbUrl,
         GEMINI_API_KEY: 'mock-test-key',
         DEMO_MODE: 'true',
       },
@@ -211,25 +198,19 @@ describe('Phase 4 X-Request-Id correlation, structured JSON logging, and gracefu
     // Subsequent sequential call after completion should also be idempotent
     await srv.close();
 
-    expect(srv.db.open).toBe(false);
+    await expect(srv.db.query('SELECT 1')).rejects.toThrow();
     expect(process.listenerCount('SIGINT')).toBe(sigintBefore);
     expect(process.listenerCount('SIGTERM')).toBe(sigtermBefore);
 
-    // WAL should be truncated (either absent or 0 bytes after clean checkpoint + close)
-    const walPath = `${dbPath}-wal`;
-    if (existsSync(walPath)) {
-      expect(statSync(walPath).size).toBe(0);
-    }
-
     // Reopen database and confirm the in-flight run finished cleanly before DB closed
-    const reopened = openDatabase(dbPath);
+    const reopened = openDatabase(dbUrl);
     try {
-      const persisted = getRunById(reopened, submittedRun.id);
+      const persisted = await getRunById(reopened, submittedRun.id);
       expect(persisted?.status).toBe('completed');
       expect(persisted?.decision).toBe('Approve');
-      expect(listStageLogsByRunId(reopened, submittedRun.id)).toHaveLength(8);
+      expect(await listStageLogsByRunId(reopened, submittedRun.id)).toHaveLength(8);
     } finally {
-      reopened.close();
+      await reopened.end();
     }
   });
 });

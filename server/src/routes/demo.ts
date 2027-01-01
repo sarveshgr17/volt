@@ -2,7 +2,7 @@ import path from 'node:path';
 import { Router } from 'express';
 import { DemoResetResponseSchema } from '@volt/shared';
 import { REPO_ROOT, type AppEnv } from '../config/env.js';
-import type { SqliteDb } from '../db/connection.js';
+import type { Database } from '../db/connection.js';
 import { resetDemoData } from '../db/seed.js';
 import {
   extractBearerToken,
@@ -18,12 +18,11 @@ import {
   type RateLimitRuleOptions,
 } from '../middleware/rate-limit.js';
 import type { PipelineQueue } from '../pipeline/queue.js';
-import { purgeOrphanedUploadParts, purgeUploadedFiles } from '../services/intake-files.js';
 import { sendApiError } from './api-error.js';
 
 export interface DemoRouterOptions {
-  db: SqliteDb;
-  env: Pick<AppEnv, 'demoMode' | 'adminSecret' | 'uploadDir'> &
+  db: Database;
+  env: Pick<AppEnv, 'demoMode' | 'adminSecret'> &
     Partial<Pick<AppEnv, 'nodeEnv' | 'allowUnsafeProductionDemoMode' | 'adminResetSecret'>>;
   queue: PipelineQueue;
   seedRunsPath?: string;
@@ -46,7 +45,7 @@ export function createDemoRouter(options: DemoRouterOptions): Router {
       'Too many demo reset requests from this IP address; please wait before resetting again',
   });
 
-  router.post('/demo/reset', demoResetRateLimiter, (req, res) => {
+  router.post('/demo/reset', demoResetRateLimiter, async (req, res) => {
     const auth = getAuthContext(req);
     const configuredAdminSecret = getConfiguredAdminSecret(env);
     const explicitResetSecret = getExplicitAdminResetSecret(env);
@@ -107,9 +106,7 @@ export function createDemoRouter(options: DemoRouterOptions): Router {
       return;
     }
 
-    const seedResult = resetDemoData(db, { seedRunsPath });
-    const uploadedDeleted = purgeUploadedFiles(env.uploadDir);
-    purgeOrphanedUploadParts(env.uploadDir);
+    const seedResult = await resetDemoData(db, { seedRunsPath });
 
     res.setHeader('Cache-Control', 'no-store');
     res.status(200).json(
@@ -118,7 +115,7 @@ export function createDemoRouter(options: DemoRouterOptions): Router {
         runs_cleared: true,
         history_inserted: seedResult.inserted,
         skipped_reason: seedResult.skippedReason,
-        uploaded_files_deleted: uploadedDeleted,
+        uploaded_files_deleted: seedResult.filesDeleted,
       }),
     );
   });

@@ -5,7 +5,7 @@ import {
   type Vendor,
   type VendorConflictDetails,
 } from '@volt/shared';
-import type { SqliteDb } from '../db/connection.js';
+import type { Database } from '../db/connection.js';
 import { getAllSettings } from '../db/settings.repo.js';
 import {
   createVendorTransactionally,
@@ -186,11 +186,11 @@ function assertNoExactVendorConflicts(
 /**
  * Validate, normalize, check conflicts/similarity, and persist a new vendor transactionally.
  */
-export function registerVendor(
-  db: SqliteDb,
+export async function registerVendor(
+  db: Database,
   rawPayload: unknown,
   options: { now?: () => string } = {},
-): Vendor {
+): Promise<Vendor> {
   const parsed = CreateVendorRequestSchema.safeParse(rawPayload);
   if (!parsed.success) {
     throw new VendorRegistrationError(
@@ -236,7 +236,7 @@ export function registerVendor(
 
   const nowFn = options.now ?? (() => new Date().toISOString());
 
-  return createVendorTransactionally(db, (nextId, existingVendors) => {
+  return await createVendorTransactionally(db, async (nextId, existingVendors,client) => {
     // 1. Exact conflicts (cannot be bypassed by confirm_similar)
     assertNoExactVendorConflicts(
       trimmedName,
@@ -247,7 +247,7 @@ export function registerVendor(
     );
 
     // 2. Fuzzy similarity check (both approved and blocked vendors)
-    const threshold = getAllSettings(db).vendor_match_probable_threshold;
+    const threshold = (await getAllSettings(client)).vendor_match_probable_threshold;
     let highestHit: VendorSimilarityHit | null = findClosestVendorMatch(
       normalizedName,
       existingVendors,
@@ -292,11 +292,11 @@ export function registerVendor(
 /**
  * Validate partial updates, enforce tax ID & exact-conflict invariants, and update an existing vendor.
  */
-export function updateVendor(
-  db: SqliteDb,
+export async function updateVendor(
+  db: Database,
   vendorId: string,
   rawPayload: unknown,
-): Vendor {
+): Promise<Vendor> {
   const parsed = UpdateVendorRequestSchema.safeParse(rawPayload);
   if (!parsed.success) {
     throw new VendorRegistrationError(
@@ -308,7 +308,7 @@ export function updateVendor(
   }
 
   const input = parsed.data;
-  const updated = updateVendorTransactionally(db, vendorId, (existing, otherVendors) => {
+  const updated = await updateVendorTransactionally(db, vendorId, (existing, otherVendors) => {
     const nextName = input.name !== undefined ? input.name.trim() : existing.name;
     const normalizedName = normalizeVendorName(nextName);
     if (normalizedName.length === 0) {
@@ -380,13 +380,13 @@ export function updateVendor(
  * Remove a vendor only if it has no linked purchase orders or processed runs.
  * Rejects referenced vendors with 409 VENDOR_IN_USE so audit history stays intact.
  */
-export function removeVendor(db: SqliteDb, vendorId: string): { ok: true; id: string } {
+export async function removeVendor(db: Database, vendorId: string): Promise<{ ok: true; id: string }> {
   const trimmedId = vendorId.trim();
   if (!trimmedId) {
     throw new VendorRegistrationError(400, 'INVALID_REQUEST', 'Vendor ID is required');
   }
 
-  const outcome = deleteVendorById(db, trimmedId);
+  const outcome = await deleteVendorById(db, trimmedId);
   if (!outcome.deleted && outcome.reason === 'not_found') {
     throw new VendorRegistrationError(
       404,

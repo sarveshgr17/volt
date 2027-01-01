@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { testDatabaseUrl } from './postgres.js';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -12,7 +13,7 @@ import {
 } from '@volt/shared';
 import { createApp } from '../app.js';
 import { loadEnv } from '../config/env.js';
-import { ensureDirectoryExists, openDatabase, type SqliteDb } from '../db/connection.js';
+import { openDatabase, safeInteger, type DbPool } from '../db/connection.js';
 import { checkDatabaseReadHealth, verifyDatabaseStartup } from '../db/health.js';
 import { runMigrations } from '../db/migrations.js';
 import { PipelineEventBus } from '../pipeline/event-bus.js';
@@ -45,7 +46,7 @@ function listenOnLocalhost(app: ReturnType<typeof createApp>): Promise<RunningSe
 
 describe('Server foundation, health check, and smoke SSE', () => {
   const tempDirs: string[] = [];
-  const dbs: SqliteDb[] = [];
+  const dbs: DbPool[] = [];
   const servers: RunningServer[] = [];
 
   afterEach(async () => {
@@ -53,7 +54,7 @@ describe('Server foundation, health check, and smoke SSE', () => {
       await srv.close();
     }
     for (const db of dbs.splice(0)) {
-      db.close();
+      await db.end();
     }
     for (const dir of tempDirs.splice(0)) {
       rmSync(dir, { recursive: true, force: true });
@@ -61,12 +62,12 @@ describe('Server foundation, health check, and smoke SSE', () => {
   });
 
   it('validates shared schemas and env defaults cleanly', () => {
-    const env = loadEnv({});
+    const env = loadEnv({DATABASE_URL:'postgresql://localhost/volt_test'});
     expect(env.port).toBe(3001);
     expect(env.geminiModel).toBe('gemini-3.5-flash-lite');
     expect(env.geminiFallbackModel).toBe('gemini-3.1-flash-lite');
-    expect(env.databasePath.endsWith(path.join('server', 'data', 'app.db'))).toBe(true);
-    expect(env.uploadDir.endsWith(path.join('server', 'data', 'uploads'))).toBe(true);
+    expect(env.databaseUrl).toBe('postgresql://localhost/volt_test');
+    expect(() => loadEnv({})).toThrow();
 
     const parsed = ExtractedInvoiceSchema.parse({
       vendor_name: { value: 'Acme Corp', found: true, confidence: 0.99 },
@@ -88,36 +89,41 @@ describe('Server foundation, health check, and smoke SSE', () => {
     expect(parsed.consistency_evidence).toEqual([]);
   });
 
-  it('opens SQLite in WAL mode, verifies startup write/read and UPLOAD_DIR, and serves read-only health + static SPA', async () => {
+  it('M1 refuses unsafe PostgreSQL integers on read and write', async () => {
+    expect(safeInteger('9007199254740991')).toBe(Number.MAX_SAFE_INTEGER);
+    expect(() => safeInteger('9007199254740992')).toThrow(RangeError);
+    expect(() => safeInteger(-9007199254740992)).toThrow(RangeError);
+    const db = openDatabase(await testDatabaseUrl());
+    dbs.push(db);
+    await expect(db.query('SELECT 9007199254740992::bigint')).rejects.toThrow(RangeError);
+    const result = await db.query<{ cents: number }>('SELECT 9007199254740991::bigint AS cents');
+    expect(result.rows[0].cents).toBe(Number.MAX_SAFE_INTEGER);
+  });
+
+  it('opens PostgreSQL, verifies startup, and serves read-only health + static SPA', async () => {
     const tempDir = mkdtempSync(path.join(tmpdir(), 'volt-phase0-'));
     tempDirs.push(tempDir);
 
-    const dbPath = path.join(tempDir, 'nested', 'app.db');
-    const uploadDir = path.join(tempDir, 'uploads');
+    const dbUrl = await testDatabaseUrl();
     const distDir = path.join(tempDir, 'client-dist');
     mkdirSync(distDir, { recursive: true });
     writeFileSync(path.join(distDir, 'index.html'), '<!doctype html><html><body>VOLT</body></html>', 'utf8');
 
     const env = loadEnv({
-      DATABASE_PATH: dbPath,
-      UPLOAD_DIR: uploadDir,
+      DATABASE_URL: dbUrl,
       NODE_ENV: 'test',
     });
 
-    ensureDirectoryExists(env.uploadDir);
-    const db = openDatabase(env.databasePath);
+    const db = openDatabase(env.databaseUrl);
     dbs.push(db);
 
-    const startup = verifyDatabaseStartup(db, env.uploadDir);
-    expect(startup.wal).toBe(true);
-    expect(startup.journalMode).toBe('wal');
-    expect(existsSync(dbPath)).toBe(true);
-    expect(existsSync(uploadDir)).toBe(true);
+    const startup = await verifyDatabaseStartup(db);
+    expect(Date.parse(startup.checkedAt)).toBeGreaterThan(0);
 
-    runMigrations(db);
+    await runMigrations(db);
 
-    const readHealth = checkDatabaseReadHealth(db);
-    expect(readHealth).toEqual({ ok: true, wal: true });
+    const readHealth = await checkDatabaseReadHealth(db);
+    expect(readHealth).toEqual({ ok: true });
 
     const app = createApp(
       {
@@ -142,7 +148,7 @@ describe('Server foundation, health check, and smoke SSE', () => {
     const body = HealthResponseSchema.parse(await res.json());
     expect(body.ok).toBe(true);
     expect(body.db).toBe('ok');
-    expect(body.wal).toBe(true);
+    expect(body).not.toHaveProperty('wal');
     expect(body.models).toEqual({
       primary: 'gemini-3.5-flash-lite',
       fallback: 'gemini-3.1-flash-lite',
@@ -156,6 +162,10 @@ describe('Server foundation, health check, and smoke SSE', () => {
     expect(missing.status).toBe(404);
     const errPayload = ApiErrorSchema.parse(await missing.json());
     expect(errPayload.error.code).toBe('NOT_FOUND');
+    await dbs.pop()?.end();
+    const unavailable = await fetch(srv.baseUrl + '/api/health');
+    expect(unavailable.status).toBe(503);
+    expect(await unavailable.json()).toMatchObject({ok:false,db:'error'});
   });
 
   it('streams SSE smoke events with required headers, Last-Event-ID replay, and ping heartbeat', async () => {
@@ -165,15 +175,13 @@ describe('Server foundation, health check, and smoke SSE', () => {
     tempDirs.push(tempDir);
 
     const env = loadEnv({
-      DATABASE_PATH: path.join(tempDir, 'app.db'),
-      UPLOAD_DIR: path.join(tempDir, 'uploads'),
+      DATABASE_URL: await testDatabaseUrl(),
       NODE_ENV: 'test',
     });
-    ensureDirectoryExists(env.uploadDir);
-    const db = openDatabase(env.databasePath);
+    const db = openDatabase(env.databaseUrl);
     dbs.push(db);
-    verifyDatabaseStartup(db, env.uploadDir);
-    runMigrations(db);
+    await verifyDatabaseStartup(db);
+    await runMigrations(db);
 
     const app = createApp(
       {

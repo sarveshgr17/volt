@@ -1,72 +1,34 @@
-import {
-  ExtractionCacheEntrySchema,
-  ExtractedInvoiceSchema,
-  type ExtractionCacheEntry,
-} from '@volt/shared';
-import type { SqliteDb } from './connection.js';
+import { ExtractionCacheEntrySchema, type ExtractionCacheEntry } from '@volt/shared';
+import { OWNER_ID, type Database } from './connection.js';
 
-interface ExtractionCacheRow {
-  file_hash: string;
-  extraction_version: string;
-  model: string;
-  extracted_json: string;
-  created_at: string;
-}
-
-/**
- * Look up a cached Gemini extraction by (file_hash, extraction_version).
- */
-export function getCachedExtraction(
-  db: SqliteDb,
+export async function getCachedExtraction(
+  db: Database,
   fileHash: string,
   extractionVersion: string,
-): ExtractionCacheEntry | null {
-  const row = db
-    .prepare(
-      `SELECT file_hash, extraction_version, model, extracted_json, created_at
-       FROM extraction_cache
-       WHERE file_hash = ? AND extraction_version = ?`,
-    )
-    .get(fileHash, extractionVersion) as ExtractionCacheRow | undefined;
-
-  if (!row) {
-    return null;
-  }
-
-  const extractedParsed = ExtractedInvoiceSchema.parse(
-    JSON.parse(row.extracted_json),
+): Promise<ExtractionCacheEntry | null> {
+  const { rows } = await db.query(
+    `SELECT file_hash, extraction_version, model, extracted_json, created_at
+     FROM extraction_cache WHERE owner_id=$1 AND file_hash=$2 AND extraction_version=$3`,
+    [OWNER_ID, fileHash, extractionVersion],
   );
-
-  return ExtractionCacheEntrySchema.parse({
-    file_hash: row.file_hash,
-    extraction_version: row.extraction_version,
-    model: row.model,
-    extracted_json: extractedParsed,
-    created_at: row.created_at,
-  });
+  return rows[0] ? ExtractionCacheEntrySchema.parse(rows[0]) : null;
 }
 
-/**
- * Persist or overwrite an extraction cache entry keyed by (file_hash, extraction_version).
- */
-export function putCachedExtraction(
-  db: SqliteDb,
+export async function putCachedExtraction(
+  db: Database,
   entry: ExtractionCacheEntry,
-): void {
-  const validated = ExtractionCacheEntrySchema.parse(entry);
-  db.prepare(
-    `INSERT OR REPLACE INTO extraction_cache (
-       file_hash,
-       extraction_version,
-       model,
-       extracted_json,
-       created_at
-     ) VALUES (?, ?, ?, ?, ?)`,
-  ).run(
-    validated.file_hash,
-    validated.extraction_version,
-    validated.model,
-    JSON.stringify(validated.extracted_json),
-    validated.created_at,
+): Promise<void> {
+  const data = ExtractionCacheEntrySchema.parse(entry);
+  await db.query(
+    `INSERT INTO extraction_cache (owner_id,file_hash,extraction_version,model,extracted_json,created_at)
+     VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`,
+    [
+      OWNER_ID,
+      data.file_hash,
+      data.extraction_version,
+      data.model,
+      data.extracted_json,
+      data.created_at,
+    ],
   );
 }

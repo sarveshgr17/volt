@@ -40,6 +40,7 @@ export const PurchaseOrderLineItemSchema = z.object({
 export const PurchaseOrderSchema = z.object({
   id: z.string(),
   vendor_id: z.string(),
+  uploaded_file_id: z.uuid().nullable().optional(),
   currency: z.string().default('USD'),
   line_items: z.array(PurchaseOrderLineItemSchema),
   subtotal_cents: z.number().int().nonnegative(),
@@ -94,7 +95,7 @@ export const SettingsMapSchema = z.object({
   vendor_match_lookalike_threshold: z.number().min(0).max(1),
   vendor_match_ambiguity_margin: z.number().min(0).max(1),
   tax_id_warn_distance: z.number().int().nonnegative(),
-  max_upload_size_mb: z.number().int().positive(),
+  max_upload_size_mb: z.number().int().min(1).max(10),
   max_pages: z.number().int().positive(),
 });
 
@@ -105,8 +106,8 @@ export const RunRecordSchema = z.object({
   status: RunStatusSchema,
   origin: RunOriginSchema,
   file_name: z.string(),
-  file_path: z.string(),
-  file_hash: z.string().nullable(),
+  uploaded_file_id: z.uuid(),
+  file_hash: z.string().regex(/^[0-9a-f]{64}$/),
   vendor_id: z.string().nullable(),
   vendor_name_norm: z.string().nullable(),
   po_id: z.string().nullable(),
@@ -175,7 +176,9 @@ export const SeedStageLogSchema = z.object({
   duration_ms: z.number().int().nonnegative().nullable().default(null),
 });
 
-export const SeedRunEntrySchema = RunRecordSchema.extend({
+export const SeedRunEntrySchema = RunRecordSchema.omit({ uploaded_file_id: true }).extend({
+  file_path: z.string(), // Static fixture input only
+  file_hash: z.string().nullable(),
   origin: z.literal('seed'),
   stage_logs: z.array(SeedStageLogSchema).default([]),
 });

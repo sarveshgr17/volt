@@ -15,5 +15,9 @@ export default defineConfig({
       'client/src/**/*.test.ts',
     ],
     environment: 'node',
+    // Bound concurrent PostgreSQL pools and PDF buffers on high-core hosts.
+    maxWorkers: 4,
+    testTimeout: 20_000,
+    hookTimeout: 20_000,
   },
 });

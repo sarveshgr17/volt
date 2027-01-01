@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { CLIENT_DIST_DIR, type AppEnv } from './config/env.js';
-import type { SqliteDb } from './db/connection.js';
+import type { Database } from './db/connection.js';
 import { AdminSessionStore, createSiteAuthMiddleware } from './middleware/auth.js';
 import type { RateLimitRuleOptions } from './middleware/rate-limit.js';
 import {
@@ -23,10 +23,10 @@ import { createHealthRouter } from './routes/health.js';
 import { createReferenceRouter } from './routes/reference.js';
 import { createRunsRouter } from './routes/runs.js';
 import { createSmokeSseRouter, type SmokeSseOptions } from './routes/smoke-sse.js';
-import { UploadRejectedError } from './services/intake-files.js';
+import { IntakeError, UploadRejectedError } from './services/intake-files.js';
 
 export interface AppDependencies {
-  db: SqliteDb;
+  db: Database;
   env: AppEnv;
   pipelineQueue: PipelineQueue;
   eventBus: PipelineEventBus;
@@ -177,7 +177,6 @@ export function createApp(
     '/api',
     createRunsRouter({
       db,
-      env,
       queue: pipelineQueue,
       eventBus,
       heartbeatIntervalMs: options.sseHeartbeatIntervalMs,
@@ -254,6 +253,11 @@ export function createApp(
       });
     };
 
+    if (err instanceof IntakeError) {
+      const status = err.code === 'FILE_TOO_LARGE' ? 413 : err.code === 'INVALID_PDF_MAGIC' ? 415 : 422;
+      sendApiError(res, status, err.code, err.message);
+      return;
+    }
     if (err instanceof UploadRejectedError) {
       logError(err.status, err.code, err.message);
       sendApiError(res, err.status, err.code, err.message);
@@ -265,9 +269,7 @@ export function createApp(
       sendApiError(res, 400, 'INVALID_JSON', msg);
       return;
     }
-    const unexpectedMsg =
-      err instanceof Error ? err.message : 'An unexpected server error occurred';
-    logError(500, 'INTERNAL_ERROR', unexpectedMsg);
+    logError(500, 'INTERNAL_ERROR', 'An unexpected server error occurred');
     sendApiError(res, 500, 'INTERNAL_ERROR', 'An unexpected server error occurred');
   });
 

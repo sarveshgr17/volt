@@ -1,3 +1,4 @@
+import { createTestSchema } from '../src/__tests__/test-schema.js';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { V11GroundTruthSchema, type ExtractedPurchaseOrder } from '@volt/shared';
@@ -150,10 +151,11 @@ async function main(): Promise<void> {
     JSON.parse(readFileSync(groundTruthPath, 'utf8')),
   );
 
-  const db = openDatabase(':memory:');
+  const schema = await createTestSchema();
+  const db = openDatabase(schema.url);
   try {
-    runMigrations(db);
-    seedReferenceData(db);
+    await runMigrations(db);
+    await seedReferenceData(db);
 
     const cases = [
       { key: 'po_clean', entry: groundTruth.po_clean },
@@ -194,12 +196,14 @@ async function main(): Promise<void> {
       for (const issue of allIssues) {
         console.error(`  - ${issue}`);
       }
-      process.exit(1);
+      process.exitCode = 1;
+      return;
     }
 
     console.info('[check-po-extraction] Live Gemini PO extraction matched V1.1 ground truth.');
   } finally {
-    db.close();
+    await db.end();
+    await schema.drop();
   }
 }
 

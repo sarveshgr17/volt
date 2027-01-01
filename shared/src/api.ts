@@ -21,7 +21,6 @@ export const ApiErrorSchema = z.object({
 export const HealthResponseSchema = z.object({
   ok: z.boolean(),
   db: z.enum(['ok', 'error']),
-  wal: z.boolean(),
   models: z.object({
     primary: z.string(),
     fallback: z.string(),
@@ -213,7 +212,7 @@ export const UpdateSettingsRequestSchema = z
     vendor_match_lookalike_threshold: z.number().min(0.3).max(0.99).optional(),
     vendor_match_ambiguity_margin: z.number().min(0.0).max(0.5).optional(),
     tax_id_warn_distance: z.number().int().min(0).max(5).optional(),
-    max_upload_size_mb: z.number().int().min(1).max(100).optional(),
+    max_upload_size_mb: z.number().int().min(1).max(10).optional(),
     max_pages: z.number().int().min(1).max(200).optional(),
   })
   .refine((data) => Object.values(data).some((value) => value !== undefined), {

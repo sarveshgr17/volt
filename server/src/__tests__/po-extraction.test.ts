@@ -1,3 +1,4 @@
+import { testDatabaseUrl } from './postgres.js';
 import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -81,18 +82,17 @@ async function uploadPdfToExtract(
 async function startExtractApp(options: CreateAppOptions = {}): Promise<TestServer> {
   const dir = mkdtempSync(path.join(tmpdir(), 'volt-po-extract-'));
   tempDirs.push(dir);
-  const dbPath = path.join(dir, 'test.db');
+  const dbUrl = await testDatabaseUrl();
   const uploadDir = path.join(dir, 'uploads');
   mkdirSync(uploadDir, { recursive: true });
 
-  const db = openDatabase(dbPath);
-  runMigrations(db);
-  seedReferenceData(db);
+  const db = openDatabase(dbUrl);
+  await runMigrations(db);
+  await seedReferenceData(db);
 
   const env = loadEnv({
     NODE_ENV: 'test',
-    DATABASE_PATH: dbPath,
-    UPLOAD_DIR: uploadDir,
+    DATABASE_URL: dbUrl,
     GEMINI_API_KEY: 'super-secret-api-key-123',
     GEMINI_MODEL: 'gemini-primary-test',
     GEMINI_FALLBACK_MODEL: 'gemini-fallback-test',
@@ -113,11 +113,10 @@ async function startExtractApp(options: CreateAppOptions = {}): Promise<TestServ
     db,
     uploadDir,
     close: () =>
-      new Promise((resolve) => {
+      new Promise((resolve, reject) => {
         server.closeAllConnections();
         server.close(() => {
-          db.close();
-          resolve();
+          void db.end().then(resolve,reject);
         });
       }),
   };
@@ -137,6 +136,43 @@ afterEach(async () => {
 });
 
 describe('V1.1 Purchase Order PDF extraction (POST /api/purchase-orders/extract)', () => {
+  it('M1 links a draft PDF to the confirmed purchase order and serves the original bytes', async () => {
+    const srv = await startExtractApp({
+      poExtractionGeminiClient: {
+        generateContent: () => Promise.resolve(JSON.stringify(makeValidExtractedPo())),
+      },
+    });
+    const bytes = Buffer.alloc(10_485_760, 32);
+    (await buildSamplePdf(1)).copy(bytes);
+    const oversized = await uploadPdfToExtract(srv.baseUrl, Buffer.alloc(10_485_761));
+    expect(oversized.status).toBe(413);
+    expect((await srv.db.query('SELECT id FROM uploaded_files')).rowCount).toBe(0);
+    const response = await uploadPdfToExtract(srv.baseUrl, bytes);
+    expect(response.status).toBe(200);
+    const { uploaded_file_id } = (await response.json()) as { uploaded_file_id: string };
+    expect(uploaded_file_id).toBeTruthy();
+    const url = srv.baseUrl + '/api/purchase-orders';
+    const registered = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        uploaded_file_id,
+        po_reference: 'PO-2026-4401',
+        vendor_id: 'VND001',
+        currency: 'USD',
+        valid_from: '2026-05-01',
+        valid_until: '2027-05-01',
+        tax_amount: '80',
+        confirm_tax: true,
+        line_items: [{ description: 'Wrench', quantity: '10', unit_price: '100' }],
+      }),
+    });
+    expect(registered.status).toBe(201);
+    const pdf = await fetch(url + '/PO-2026-4401/file');
+    expect(pdf.headers.get('content-type')).toBe('application/pdf');
+    expect(Buffer.from(await pdf.arrayBuffer()).equals(bytes)).toBe(true);
+  });
+
   it('extracts valid PO draft, resolves suggestions cleanly, caches in memory, and leaves zero disk files or invoice DB rows', async () => {
     let calls = 0;
     const mockClient: GeminiTextClient = {
@@ -168,11 +204,10 @@ describe('V1.1 Purchase Order PDF extraction (POST /api/purchase-orders/extract)
     expect(calls).toBe(1);
 
     // Zero runs, stage_logs, or extraction_cache entries written; uploadDir untouched
-    expect(countRuns(srv.db)).toBe(0);
-    const stageRow = srv.db.prepare('SELECT COUNT(*) AS c FROM stage_logs').get() as { c: number };
-    const cacheRow = srv.db
-      .prepare('SELECT COUNT(*) AS c FROM extraction_cache')
-      .get() as { c: number };
+    expect(await countRuns(srv.db)).toBe(0);
+    const stageRow = (await srv.db.query<{c:number}>('SELECT COUNT(*) AS c FROM stage_logs')).rows[0];
+    const cacheRow = (await srv.db.query<{c:number}>('SELECT COUNT(*) AS c FROM extraction_cache')).rows[0];
+    expect((await srv.db.query('SELECT id FROM uploaded_files')).rowCount).toBe(2);
     expect(stageRow.c).toBe(0);
     expect(cacheRow.c).toBe(0);
     expect(readdirSync(srv.uploadDir)).toEqual([]);
@@ -206,7 +241,7 @@ describe('V1.1 Purchase Order PDF extraction (POST /api/purchase-orders/extract)
     expect(body.draft.suggestions.valid_from_ambiguous).toBe(true);
     expect(body.draft.suggestions.valid_until_iso).toBeNull();
     expect(body.draft.suggestions.tax_amount).toBeNull();
-    expect(countRuns(srv.db)).toBe(0);
+    expect(await countRuns(srv.db)).toBe(0);
   });
 
   it('retries once on invalid JSON and maps unusable drafts (422), oversized/invalid PDFs (400/413/422), and Gemini outages (503) without leaking secrets', async () => {
@@ -276,14 +311,14 @@ describe('V1.1 Purchase Order PDF extraction (POST /api/purchase-orders/extract)
     expect(outageText).not.toContain('super-secret-api-key-123');
     expect(modelsCalled).toEqual(['gemini-primary-test', 'gemini-fallback-test']);
 
-    // Non-PDF MIME / missing file -> 400; corrupt bytes -> 422; > max_pages -> 422; > max_upload_size_mb -> 413
+    // Non-PDF MIME -> 415, missing file -> 400; corrupt bytes -> 422; > max_pages -> 422; > max_upload_size_mb -> 413
     const nonPdfRes = await uploadPdfToExtract(
       srvOutage.baseUrl,
       Buffer.from('hello'),
       'notes.txt',
       'text/plain',
     );
-    expect(nonPdfRes.status).toBe(400);
+    expect(nonPdfRes.status).toBe(415);
 
     const noFileRes = await fetch(`${srvOutage.baseUrl}/api/purchase-orders/extract`, {
       method: 'POST',
@@ -294,7 +329,7 @@ describe('V1.1 Purchase Order PDF extraction (POST /api/purchase-orders/extract)
     const badMagicRes = await uploadPdfToExtract(srvOutage.baseUrl, Buffer.from('not-a-pdf'));
     expect(badMagicRes.status).toBe(422);
 
-    upsertSettings(srvOutage.db, { max_pages: 1, max_upload_size_mb: 1 });
+    await upsertSettings(srvOutage.db, { max_pages: 1, max_upload_size_mb: 1 });
     const twoPagePdf = await buildSamplePdf(2);
     const overPagesRes = await uploadPdfToExtract(srvOutage.baseUrl, twoPagePdf);
     expect(overPagesRes.status).toBe(422);
@@ -325,9 +360,9 @@ describe('V1.1 Purchase Order PDF extraction (POST /api/purchase-orders/extract)
   });
 
   it('enforces totalTimeoutMs overall extraction deadline with 504 EXTRACTION_TIMEOUT', async () => {
-    const db = openDatabase(':memory:');
-    runMigrations(db);
-    seedReferenceData(db);
+    const db = openDatabase(await testDatabaseUrl());
+    await runMigrations(db);
+    await seedReferenceData(db);
 
     const slowPrimaryThenFail: GeminiTextClient = {
       generateContent: async () => {
@@ -363,7 +398,7 @@ describe('V1.1 Purchase Order PDF extraction (POST /api/purchase-orders/extract)
         code: 'EXTRACTION_TIMEOUT',
       } satisfies Partial<PoExtractionError>);
     } finally {
-      db.close();
+      await db.end();
     }
   });
 });

@@ -75,6 +75,7 @@ export const PurchaseOrderExtractionDraftSchema = z.object({
 });
 
 export const ExtractPurchaseOrderResponseSchema = z.object({
+  uploaded_file_id: z.uuid(),
   draft: PurchaseOrderExtractionDraftSchema,
 });
 

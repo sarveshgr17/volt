@@ -1,6 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
+import { testDatabaseUrl } from './postgres.js';
 import type http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { NormalisedInvoiceSchema, type PurchaseOrderWithBalance } from '@volt/shared';
@@ -20,27 +18,22 @@ import { createApp, type CreateAppOptions } from '../app.js';
 interface TestServer {
   baseUrl: string;
   db: ReturnType<typeof openDatabase>;
-  dbPath: string;
+  dbUrl: string;
   close: () => Promise<void>;
 }
 
 const openServers: TestServer[] = [];
-const tempDirs: string[] = [];
 
 async function startTestApp(options: CreateAppOptions = {}): Promise<TestServer> {
-  const dir = mkdtempSync(path.join(tmpdir(), 'volt-po-save-'));
-  tempDirs.push(dir);
-  const dbPath = path.join(dir, 'test.db');
-  const uploadDir = path.join(dir, 'uploads');
+  const dbUrl = await testDatabaseUrl();
 
-  const db = openDatabase(dbPath);
-  runMigrations(db);
-  seedReferenceData(db);
+  const db = openDatabase(dbUrl);
+  await runMigrations(db);
+  await seedReferenceData(db);
 
   const env = loadEnv({
     NODE_ENV: 'test',
-    DATABASE_PATH: dbPath,
-    UPLOAD_DIR: uploadDir,
+    DATABASE_URL: dbUrl,
     DEMO_MODE: 'true',
   });
 
@@ -56,13 +49,12 @@ async function startTestApp(options: CreateAppOptions = {}): Promise<TestServer>
   const instance: TestServer = {
     baseUrl: `http://127.0.0.1:${String(addr.port)}`,
     db,
-    dbPath,
+    dbUrl,
     close: () =>
-      new Promise((resolve) => {
+      new Promise((resolve, reject) => {
         server.closeAllConnections();
         server.close(() => {
-          db.close();
-          resolve();
+          void db.end().then(resolve,reject);
         });
       }),
   };
@@ -74,10 +66,6 @@ afterEach(async () => {
   while (openServers.length > 0) {
     const srv = openServers.pop();
     if (srv) await srv.close();
-  }
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -119,7 +107,7 @@ describe('V1.1 Purchase Order saving and validation (POST /api/purchase-orders)'
     expect(body.purchase_order.total_cents).toBe(37_652);
     expect(body.purchase_order.billed_cents).toBe(0);
     expect(body.purchase_order.remaining_balance_cents).toBe(37_652);
-    expect(countRuns(srv.db)).toBe(0);
+    expect(await countRuns(srv.db)).toBe(0);
 
     // Immediately visible via GET /api/purchase-orders
     const listRes = await fetch(`${srv.baseUrl}/api/purchase-orders`);
@@ -146,7 +134,7 @@ describe('V1.1 Purchase Order saving and validation (POST /api/purchase-orders)'
       ],
       consistency_evidence: [],
     });
-    const allPos = listPurchaseOrders(srv.db);
+    const allPos = await listPurchaseOrders(srv.db);
     const matchRes = matchPurchaseOrder(
       NormalisedInvoiceSchema.parse(normalised),
       {
@@ -190,11 +178,11 @@ describe('V1.1 Purchase Order saving and validation (POST /api/purchase-orders)'
     });
     expect(res.status).toBe(201);
 
-    const reopened = openDatabase(srv.dbPath);
+    const reopened = openDatabase(srv.dbUrl);
     try {
-      expect(listPurchaseOrders(reopened).some((po) => po.id === 'PO-2025-9999')).toBe(true);
+      expect((await listPurchaseOrders(reopened)).some((po) => po.id === 'PO-2025-9999')).toBe(true);
     } finally {
-      reopened.close();
+      await reopened.end();
     }
   });
 

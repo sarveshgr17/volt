@@ -1,6 +1,6 @@
 import type { ExtractedInvoice } from '@volt/shared';
 import type { AppEnv } from '../../config/env.js';
-import type { SqliteDb } from '../../db/connection.js';
+import type { Database } from '../../db/connection.js';
 import type { GeminiRetryDelayOptions, GeminiTextClient } from '../../services/gemini-client.js';
 import { extractInvoiceWithGemini } from '../../services/gemini-extraction.js';
 
@@ -13,7 +13,7 @@ export interface ExtractionStageResult {
  * Stage 2 (extraction): run cached or Gemini PDF extraction matching ExtractedInvoiceSchema.
  */
 export async function runExtractionStage(
-  db: SqliteDb,
+  db: Database,
   params: {
     pdfBuffer: Buffer;
     fileHash: string;

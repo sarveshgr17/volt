@@ -4,7 +4,7 @@ import {
   UpdatePurchaseOrderRequestSchema,
   type PurchaseOrderWithBalance,
 } from '@volt/shared';
-import type { SqliteDb } from '../db/connection.js';
+import { OWNER_ID, type Database } from '../db/connection.js';
 import {
   createPurchaseOrderTransactionally,
   updatePurchaseOrderTransactionally,
@@ -44,22 +44,18 @@ function isStrictIsoCalendarDate(value: string): boolean {
     return false;
   }
   const dt = new Date(Date.UTC(year, month - 1, day));
-  return (
-    dt.getUTCFullYear() === year &&
-    dt.getUTCMonth() === month - 1 &&
-    dt.getUTCDate() === day
-  );
+  return dt.getUTCFullYear() === year && dt.getUTCMonth() === month - 1 && dt.getUTCDate() === day;
 }
 
 /**
  * Validate a reviewed PO request, compute authoritative money values via BigInt, check
  * printed-value discrepancies, normalize the PO reference, and persist inside a transaction.
  */
-export function registerPurchaseOrder(
-  db: SqliteDb,
+export async function registerPurchaseOrder(
+  db: Database,
   rawPayload: unknown,
   options: { now?: () => string } = {},
-): PurchaseOrderWithBalance {
+): Promise<PurchaseOrderWithBalance> {
   const parsed = CreatePurchaseOrderRequestSchema.safeParse(rawPayload);
   if (!parsed.success) {
     throw new PoRegistrationError(
@@ -139,7 +135,7 @@ export function registerPurchaseOrder(
   let discrepancies;
   try {
     calculated = calculatePurchaseOrderAmounts(input);
-    const toleranceCents = getAllSettings(db).tax_rounding_tolerance_cents;
+    const toleranceCents = (await getAllSettings(db)).tax_rounding_tolerance_cents;
     discrepancies = findPoPrintedDiscrepancies(input, calculated, toleranceCents);
   } catch (err) {
     if (err instanceof PoMoneyValidationError) {
@@ -165,8 +161,16 @@ export function registerPurchaseOrder(
 
   const nowFn = options.now ?? (() => new Date().toISOString());
 
-  return createPurchaseOrderTransactionally(db, (existingPos) => {
-    const vendor = getVendorById(db, input.vendor_id);
+  return await createPurchaseOrderTransactionally(db, async (existingPos, client) => {
+    if (input.uploaded_file_id) {
+      const result = await client.query(
+        'SELECT id FROM uploaded_files WHERE owner_id=$1 AND id=$2',
+        [OWNER_ID, input.uploaded_file_id],
+      );
+      if (!result.rowCount)
+        throw new PoRegistrationError(404, 'FILE_NOT_FOUND', 'Source PDF was not found');
+    }
+    const vendor = await getVendorById(client, input.vendor_id);
     if (!vendor) {
       throw new PoRegistrationError(
         404,
@@ -175,9 +179,7 @@ export function registerPurchaseOrder(
       );
     }
 
-    const duplicate = existingPos.find(
-      (po) => canonicalAlnum(po.id) === canonicalRef,
-    );
+    const duplicate = existingPos.find((po) => canonicalAlnum(po.id) === canonicalRef);
     if (duplicate) {
       throw new PoRegistrationError(
         409,
@@ -189,6 +191,7 @@ export function registerPurchaseOrder(
 
     return {
       id: normalizedRef,
+      uploaded_file_id: input.uploaded_file_id,
       vendor_id: vendor.id,
       currency: 'USD',
       line_items: calculated.lineItems,
@@ -206,11 +209,11 @@ export function registerPurchaseOrder(
 /**
  * Validate partial updates (status / valid_until calendar & range invariants) and persist PO changes.
  */
-export function updatePurchaseOrder(
-  db: SqliteDb,
+export async function updatePurchaseOrder(
+  db: Database,
   poId: string,
   rawPayload: unknown,
-): PurchaseOrderWithBalance {
+): Promise<PurchaseOrderWithBalance> {
   const parsed = UpdatePurchaseOrderRequestSchema.safeParse(rawPayload);
   if (!parsed.success) {
     throw new PoRegistrationError(
@@ -222,7 +225,7 @@ export function updatePurchaseOrder(
   }
 
   const input = parsed.data;
-  const updated = updatePurchaseOrderTransactionally(db, poId, (existing) => {
+  const updated = await updatePurchaseOrderTransactionally(db, poId, (existing) => {
     const nextValidUntil = input.valid_until ?? existing.valid_until;
     if (input.valid_until !== undefined) {
       if (!isStrictIsoCalendarDate(nextValidUntil)) {
@@ -248,11 +251,7 @@ export function updatePurchaseOrder(
   });
 
   if (!updated) {
-    throw new PoRegistrationError(
-      404,
-      'PO_NOT_FOUND',
-      `Purchase order "${poId}" was not found`,
-    );
+    throw new PoRegistrationError(404, 'PO_NOT_FOUND', `Purchase order "${poId}" was not found`);
   }
 
   return updated;

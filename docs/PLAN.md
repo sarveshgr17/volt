@@ -4,13 +4,21 @@ Follow [SPEC](SPEC.md), [SCHEMA](SCHEMA.md) and [DECISIONS](DECISIONS.md). Work 
 
 ## M1 — Engineering baseline and PostgreSQL migration
 
-- [ ] **TDD first.** Extend `server/src/__tests__/db-repositories.test.ts`, `server-foundation.test.ts` and `api-sse.test.ts` for repeatable migration, transaction rollback, restart persistence, invalid PDF, exactly 10 MB and one byte over. Verify both invoice and PO file retrieval.
-- [ ] Fix `server/tsconfig.build.json` to exclude tests from production emission while retaining typechecking and Vitest discovery. Inspect build output and repository hygiene. Keep secrets, generated outputs and local databases out of version control. Leave unrelated local files alone.
-- [ ] Replace `better-sqlite3` with async `pg` in the server workspace. Update `server/src/config/env.ts`, `db/connection.ts`, `db/migrations.ts`, `db/health.ts`, repositories, seed helpers, callers and shutdown handling. Remove SQLite WAL assumptions from the shared health contract.
-- [ ] Start fresh PostgreSQL with no import. Retain SQLite separately. Use owner UUIDs and composite keys from the outset with a fixed development/test owner before M3. Defer user FKs to M3. Do not expose this intermediate build publicly.
-- [ ] Add `uploaded_files` and its repository. Replace filesystem paths in `services/intake-files.ts`, run creation, PO extraction, downloads and shared records. Confirm durable bytes survive restart. Validate the entire batch before enqueueing.
-- [ ] Give each test worker an isolated PostgreSQL schema in a dedicated test database. Use explicit fixtures and teardown. Port SQLite-specific assertions across the 21 baseline test files without skipping coverage.
-- [ ] **Gate.** All 21 baseline suites green with PostgreSQL for database-backed tests, plus new regressions. Verify clean production build output and pass `npm run check`.
+- [x] **TDD first.** Extend `server/src/__tests__/db-repositories.test.ts`, `server-foundation.test.ts` and `api-sse.test.ts` for repeatable migration, transaction rollback, restart persistence, invalid PDF, exactly 10 MB and one byte over. Verify both invoice and PO file retrieval.
+- [x] Fix `server/tsconfig.build.json` to exclude tests from production emission while retaining typechecking and Vitest discovery. Inspect build output and repository hygiene. Keep secrets, generated outputs and local databases out of version control. Leave unrelated local files alone.
+- [x] Replace `better-sqlite3` with async `pg` in the server workspace. Update `server/src/config/env.ts`, `db/connection.ts`, `db/migrations.ts`, `db/health.ts`, repositories, seed helpers, callers and shutdown handling. Remove SQLite WAL assumptions from the shared health contract.
+- [x] Start fresh PostgreSQL with no import. Retain SQLite separately. Use owner UUIDs and composite keys from the outset with a fixed development/test owner before M3. Defer user FKs to M3. Do not expose this intermediate build publicly.
+- [x] Add `uploaded_files` and its repository. Replace filesystem paths in `services/intake-files.ts`, run creation, PO extraction, downloads and shared records. Confirm durable bytes survive restart. Validate the entire batch before enqueueing.
+- [x] Give each test worker an isolated PostgreSQL schema in a dedicated test database. Use explicit fixtures and teardown. Port SQLite-specific assertions across the 21 baseline test files without skipping coverage.
+- [x] **Gate.** All 21 baseline suites green with PostgreSQL for database-backed tests, plus new regressions. Verify clean production build output and pass `npm run check`.
+
+**Verification on 2027-01-01** — Node 24.19.0, PostgreSQL 18, Vitest 5.1.2.
+
+- Four initial M1 regressions failed against the previous implementation. The focused tests passed after migration. A separate clock regression reproduced a stage ending before it started and passed after the runner fix.
+- `npm run check` passed typecheck, lint, 21 test files with 136 passing cases, and the shared, server and client builds. A clean `server/dist` contained no `__tests__`, `*.test.js` or test source maps. `git diff --check` passed.
+- Used a dedicated local `TEST_DATABASE_URL` with a new schema per fixture and four concurrent workers. Verified fallback with a test-named `DATABASE_URL`. No test schemas remained. Compiled startup applied one migration on first boot and zero on restart. Both health checks returned HTTP 200. The unavailable-pool test returned 503.
+- Verified rollback, rejected invalid batches, exact 10,485,760-byte acceptance and one-byte-over rejection for invoices and POs, and byte-for-byte retrieval of both after restart. No SQLite data was imported.
+- Keep M1 private. Balances still derive from runs and reruns still replace stage logs. M2 owns ledger postings, linked attempts, financial locking and scaled quantities. M3 replaces the fixed owner.
 
 ## M2 — Financial integrity and append-only ledger
 

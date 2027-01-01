@@ -83,6 +83,7 @@ export const PoDiscrepancyErrorDetailsSchema = z.object({
 });
 
 export const CreatePurchaseOrderRequestSchema = z.object({
+  uploaded_file_id: z.uuid().optional(),
   po_reference: z.string().trim().min(1, 'Purchase order reference is required'),
   vendor_id: z.string().trim().min(1, 'A registered vendor must be selected'),
   currency: z.string().trim().min(1, 'Currency is required'),

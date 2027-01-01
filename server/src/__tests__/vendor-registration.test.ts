@@ -1,6 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
+import { testDatabaseUrl } from './postgres.js';
 import type http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -16,27 +14,22 @@ import { createApp, type CreateAppOptions } from '../app.js';
 interface TestHttpServer {
   baseUrl: string;
   db: ReturnType<typeof openDatabase>;
-  dbPath: string;
+  dbUrl: string;
   close: () => Promise<void>;
 }
 
 const openServers: TestHttpServer[] = [];
-const tempDirs: string[] = [];
 
 async function startTestApp(options: CreateAppOptions = {}): Promise<TestHttpServer> {
-  const dir = mkdtempSync(path.join(tmpdir(), 'volt-vendor-test-'));
-  tempDirs.push(dir);
-  const dbPath = path.join(dir, 'test.db');
-  const uploadDir = path.join(dir, 'uploads');
+  const dbUrl = await testDatabaseUrl();
 
-  const db = openDatabase(dbPath);
-  runMigrations(db);
-  seedReferenceData(db);
+  const db = openDatabase(dbUrl);
+  await runMigrations(db);
+  await seedReferenceData(db);
 
   const env = loadEnv({
     NODE_ENV: 'test',
-    DATABASE_PATH: dbPath,
-    UPLOAD_DIR: uploadDir,
+    DATABASE_URL: dbUrl,
     DEMO_MODE: 'true',
   });
 
@@ -52,13 +45,12 @@ async function startTestApp(options: CreateAppOptions = {}): Promise<TestHttpSer
   const instance: TestHttpServer = {
     baseUrl: `http://127.0.0.1:${String(addr.port)}`,
     db,
-    dbPath,
+    dbUrl,
     close: () =>
-      new Promise((resolve) => {
+      new Promise((resolve, reject) => {
         server.closeAllConnections();
         server.close(() => {
-          db.close();
-          resolve();
+          void db.end().then(resolve,reject);
         });
       }),
   };
@@ -70,10 +62,6 @@ afterEach(async () => {
   while (openServers.length > 0) {
     const srv = openServers.pop();
     if (srv) await srv.close();
-  }
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -144,14 +132,14 @@ describe('V1.1 Vendor registration (POST /api/vendors)', () => {
     expect(listBody.items.map((v) => v.id)).toContain('VND105');
     expect(listBody.items.map((v) => v.id)).toContain('VND106');
 
-    // Reopen SQLite file from disk -> persisted
-    const reopened = openDatabase(srv.dbPath);
+    // Reopen PostgreSQL file from disk -> persisted
+    const reopened = openDatabase(srv.dbUrl);
     try {
-      const persisted = listVendors(reopened).map((v) => v.id);
+      const persisted = (await listVendors(reopened)).map((v) => v.id);
       expect(persisted).toContain('VND105');
       expect(persisted).toContain('VND106');
     } finally {
-      reopened.close();
+      await reopened.end();
     }
   });
 

@@ -7,7 +7,7 @@ import {
   EXTRACTION_SYSTEM_INSTRUCTION,
   EXTRACTION_VERSION,
 } from '../config/extraction-prompt.js';
-import type { SqliteDb } from '../db/connection.js';
+import type { Database } from '../db/connection.js';
 import {
   getCachedExtraction,
   putCachedExtraction,
@@ -148,14 +148,14 @@ async function runModelExtractionWithSingleRetry(
  * single schema-validation retry, and automatic fallback on 429/5xx/timeouts.
  */
 export async function extractInvoiceWithGemini(
-  db: SqliteDb,
+  db: Database,
   pdfBuffer: Buffer,
   fileHash: string,
   env: Pick<AppEnv, 'geminiApiKey' | 'geminiModel' | 'geminiFallbackModel'>,
   options: ExtractInvoiceOptions = {},
 ): Promise<ExtractInvoiceResult> {
   if (!options.bypassCache) {
-    const cached = getCachedExtraction(db, fileHash, EXTRACTION_VERSION);
+    const cached = await getCachedExtraction(db, fileHash, EXTRACTION_VERSION);
     if (cached) {
       return {
         extracted: cached.extracted_json,
@@ -246,7 +246,7 @@ export async function extractInvoiceWithGemini(
     }
   }
 
-  putCachedExtraction(db, {
+  await putCachedExtraction(db, {
     file_hash: fileHash,
     extraction_version: EXTRACTION_VERSION,
     model: usedModel,

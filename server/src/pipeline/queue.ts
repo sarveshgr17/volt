@@ -207,7 +207,7 @@ export class PipelineQueue {
           await this.executeRun(nextId);
         } catch (err) {
           console.error(
-            `[volt] Unhandled pipeline runner error for run ${nextId}: ${err instanceof Error ? err.message : 'unknown error'}`,
+            `[volt] Unhandled pipeline runner error for run ${nextId}: ${err instanceof Error ? err.name : 'unknown error'}`,
           );
         } finally {
           this.activeRunIds.delete(nextId);

@@ -1,22 +1,23 @@
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { testDatabaseUrl } from './postgres.js';
 import type http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
 import { ApiErrorSchema, ListRunsResponseSchema } from '@volt/shared';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
 import { loadEnv } from '../config/env.js';
-import { openDatabase, type SqliteDb } from '../db/connection.js';
+import { openDatabase, type DbPool } from '../db/connection.js';
 import { runMigrations } from '../db/migrations.js';
-import { seedReferenceData } from '../db/seed.js';
+import { createRun, updateRun } from '../db/runs.repo.js';
+import { insertVendorIfAbsent } from '../db/vendors.repo.js';
+import { insertPurchaseOrderIfAbsent } from '../db/purchase-orders.repo.js';
+import { upsertStageRunning, completeStageLog } from '../db/stage-logs.repo.js';
 import { getAllSettings } from '../db/settings.repo.js';
 import { PipelineEventBus } from '../pipeline/event-bus.js';
 import { PipelineQueue } from '../pipeline/queue.js';
 
 interface RunningServer {
   baseUrl: string;
-  db: SqliteDb;
+  db: DbPool;
   close: () => Promise<void>;
 }
 
@@ -39,26 +40,15 @@ interface SeedRunInput {
 }
 
 const openServers: RunningServer[] = [];
-const tempDirs: string[] = [];
 
 async function startTestApp(): Promise<RunningServer> {
-  const dir = mkdtempSync(path.join(tmpdir(), 'volt-runs-qe-'));
-  tempDirs.push(dir);
-  const dbPath = path.join(dir, 'test.db');
-  const uploadDir = path.join(dir, 'uploads');
-  mkdirSync(uploadDir, { recursive: true });
+  const dbUrl = await testDatabaseUrl();
 
-  const db = openDatabase(dbPath);
-  runMigrations(db);
-  seedReferenceData(db);
-  db.prepare('DELETE FROM runs').run();
-  db.prepare('DELETE FROM purchase_orders').run();
-  db.prepare('DELETE FROM vendors').run();
-
+  const db = openDatabase(dbUrl);
+  await runMigrations(db);
   const env = loadEnv({
     NODE_ENV: 'test',
-    DATABASE_PATH: dbPath,
-    UPLOAD_DIR: uploadDir,
+    DATABASE_URL: dbUrl,
     DEMO_MODE: 'true',
   });
 
@@ -75,11 +65,10 @@ async function startTestApp(): Promise<RunningServer> {
     baseUrl: `http://127.0.0.1:${String(addr.port)}`,
     db,
     close: () =>
-      new Promise((resolve) => {
+      new Promise((resolve, reject) => {
         server.closeAllConnections();
         server.close(() => {
-          db.close();
-          resolve();
+          void db.end().then(resolve,reject);
         });
       }),
   };
@@ -94,79 +83,82 @@ afterEach(async () => {
       await srv.close();
     }
   }
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  }
 });
 
-function insertVendor(
-  db: SqliteDb,
+async function insertVendor(
+  db: DbPool,
   id: string,
   name: string,
   status: 'approved' | 'blocked' = 'approved',
-): void {
-  db.prepare(
-    `INSERT INTO vendors (id, name, normalized_name, aliases, tax_id, status, created_at)
-     VALUES (?, ?, ?, '[]', NULL, ?, '2026-01-01T00:00:00.000Z')`,
-  ).run(id, name, name.toLowerCase(), status);
+): Promise<void> {
+  await insertVendorIfAbsent(db, {
+    id,
+    name,
+    normalized_name: name.toLowerCase(),
+    aliases: [],
+    tax_id: null,
+    status,
+    created_at: '2026-01-01T00:00:00Z',
+  });
 }
 
-function insertPurchaseOrder(
-  db: SqliteDb,
-  id: string,
-  vendorId: string,
-  currency = 'USD',
-): void {
-  db.prepare(
-    `INSERT INTO purchase_orders (
-       id, vendor_id, currency, line_items, subtotal_cents, tax_cents, total_cents,
-       valid_from, valid_until, status, created_at
-     ) VALUES (?, ?, ?, '[]', 10000, 1000, 11000, '2026-01-01', '2026-12-31', 'open', '2026-01-01T00:00:00.000Z')`,
-  ).run(id, vendorId, currency);
+async function insertPurchaseOrder(db: DbPool, id: string, vendorId: string) {
+  await insertPurchaseOrderIfAbsent(db, {
+    id,
+    vendor_id: vendorId,
+    currency: 'USD',
+    line_items: [
+      {
+        line_number: 1,
+        description: 'Test',
+        quantity: 1,
+        unit_price_e4: 1000000,
+        amount_cents: 10000,
+      },
+    ],
+    subtotal_cents: 10000,
+    tax_cents: 1000,
+    total_cents: 11000,
+    valid_from: '2026-01-01',
+    valid_until: '2026-12-31',
+    status: 'open',
+    created_at: '2026-01-01T00:00:00Z',
+  });
 }
 
-function insertRun(db: SqliteDb, input: SeedRunInput): void {
-  const settingsSnapshot = JSON.stringify(getAllSettings(db));
-
-  db.prepare(
-    `INSERT INTO runs (
-       id, status, origin, file_name, file_path, file_hash,
-       vendor_id, vendor_name_norm, po_id, invoice_number_norm,
-       invoice_date, invoice_total_cents, decision, risk_score,
-       reviewer_decision, settings_snapshot, created_at, completed_at
-     ) VALUES (?, ?, 'upload', ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    input.id,
-    input.status ?? 'completed',
-    input.fileName ?? `${input.id}.pdf`,
-    `/tmp/${input.id}.pdf`,
-    input.vendorId ?? null,
-    input.vendorNameNorm ?? null,
-    input.poId ?? null,
-    input.invoiceNumberNorm ?? null,
-    input.invoiceDate ?? null,
-    input.invoiceTotalCents ?? null,
-    input.decision ?? null,
-    input.riskScore ?? null,
-    input.reviewerDecision ?? null,
-    settingsSnapshot,
-    input.createdAt,
-    input.completedAt ?? null,
-  );
-
+async function insertRun(db: DbPool, input: SeedRunInput) {
+  await createRun(db, {
+    id: input.id,
+    origin: 'upload',
+    file_name: input.fileName ?? input.id + '.pdf',
+    content: Buffer.from('%PDF-1.4'),
+    status: input.status ?? 'completed',
+    settings_snapshot: await getAllSettings(db),
+    created_at: input.createdAt,
+  });
+  await updateRun(db, input.id, {
+    vendor_id: input.vendorId,
+    vendor_name_norm: input.vendorNameNorm,
+    po_id: input.poId,
+    invoice_number_norm: input.invoiceNumberNorm,
+    invoice_date: input.invoiceDate,
+    invoice_total_cents: input.invoiceTotalCents,
+    decision: input.decision,
+    risk_score: input.riskScore,
+    reviewer_decision: input.reviewerDecision,
+    completed_at: input.completedAt,
+  });
   if (input.normalisationOutput) {
-    db.prepare(
-      `INSERT INTO stage_logs (run_id, stage, status, input, output, error, started_at, ended_at, duration_ms)
-       VALUES (?, 'normalisation', 'success', NULL, ?, NULL, ?, ?, 12)`,
-    ).run(
-      input.id,
-      JSON.stringify(input.normalisationOutput),
-      input.createdAt,
-      input.createdAt,
-    );
+    await upsertStageRunning(db, input.id, 'normalisation', null, input.createdAt);
+    await completeStageLog(db, {
+      runId: input.id,
+      stage: 'normalisation',
+      status: 'success',
+      output: input.normalisationOutput,
+      error: null,
+      endedAt: input.createdAt,
+      durationMs: 12,
+    });
   }
 }
 
@@ -250,13 +242,13 @@ describe('GET /api/runs sorting and GET /api/runs/export CSV export', () => {
   it('sorts across pages for all 7 sortBy fields in both asc and desc with NULLS LAST', async () => {
     const srv = await startTestApp();
 
-    insertVendor(srv.db, 'V-BETA', 'Beta Logistics');
-    insertVendor(srv.db, 'V-ALPHA', 'alpha Supplies');
-    insertPurchaseOrder(srv.db, 'PO-1', 'V-ALPHA');
-    insertPurchaseOrder(srv.db, 'PO-2', 'V-BETA');
+    await insertVendor(srv.db, 'V-BETA', 'Beta Logistics');
+    await insertVendor(srv.db, 'V-ALPHA', 'alpha Supplies');
+    await insertPurchaseOrder(srv.db, 'PO-1', 'V-ALPHA');
+    await insertPurchaseOrder(srv.db, 'PO-2', 'V-BETA');
 
     // r1: linked to V-BETA -> vendor 'Beta Logistics'
-    insertRun(srv.db, {
+    await insertRun(srv.db, {
       id: 'run-1',
       vendorId: 'V-BETA',
       vendorNameNorm: 'ignored-norm',
@@ -270,7 +262,7 @@ describe('GET /api/runs sorting and GET /api/runs/export CSV export', () => {
     });
 
     // r2: linked to V-ALPHA -> vendor 'alpha Supplies'
-    insertRun(srv.db, {
+    await insertRun(srv.db, {
       id: 'run-2',
       vendorId: 'V-ALPHA',
       poId: 'PO-1',
@@ -283,7 +275,7 @@ describe('GET /api/runs sorting and GET /api/runs/export CSV export', () => {
     });
 
     // r3: unlinked vendor, uses vendor_name_norm 'Gamma Freight'
-    insertRun(srv.db, {
+    await insertRun(srv.db, {
       id: 'run-3',
       vendorId: null,
       vendorNameNorm: 'Gamma Freight',
@@ -296,7 +288,7 @@ describe('GET /api/runs sorting and GET /api/runs/export CSV export', () => {
     });
 
     // r4: nulls for vendor, invoice_number, invoice_date, invoice_total_cents, decision, risk_score
-    insertRun(srv.db, {
+    await insertRun(srv.db, {
       id: 'run-4',
       status: 'failed',
       vendorId: null,
@@ -448,12 +440,12 @@ describe('GET /api/runs sorting and GET /api/runs/export CSV export', () => {
   it('exports default Approve/completed CSV with monetary formatting, escaping, and formula neutralization', async () => {
     const srv = await startTestApp();
 
-    insertVendor(srv.db, 'V-ESC', 'Acme, "North" Supplies');
-    insertVendor(srv.db, 'V-INJ', 'Safe Vendor');
-    insertPurchaseOrder(srv.db, 'PO-ESC', 'V-ESC', 'EUR');
+    await insertVendor(srv.db, 'V-ESC', 'Acme, "North" Supplies');
+    await insertVendor(srv.db, 'V-INJ', 'Safe Vendor');
+    await insertPurchaseOrder(srv.db, 'PO-ESC', 'V-ESC');
 
     // Completed Approve run with special CSV chars + subtotal/tax/currency from normalisation stage_log
-    insertRun(srv.db, {
+    await insertRun(srv.db, {
       id: 'run-approve-1',
       status: 'completed',
       vendorId: 'V-ESC',
@@ -475,7 +467,7 @@ describe('GET /api/runs sorting and GET /api/runs/export CSV export', () => {
     });
 
     // Completed Approve run testing formula injection neutralization & valid negative monetary formatting
-    insertRun(srv.db, {
+    await insertRun(srv.db, {
       id: 'run-approve-2',
       status: 'completed',
       vendorId: null,
@@ -498,7 +490,7 @@ describe('GET /api/runs sorting and GET /api/runs/export CSV export', () => {
     });
 
     // Non-Approve completed run (excluded from default export)
-    insertRun(srv.db, {
+    await insertRun(srv.db, {
       id: 'run-flag-1',
       status: 'completed',
       vendorId: 'V-INJ',
@@ -513,7 +505,7 @@ describe('GET /api/runs sorting and GET /api/runs/export CSV export', () => {
     });
 
     // Queued Approve run (excluded unless status=all or status=queued)
-    insertRun(srv.db, {
+    await insertRun(srv.db, {
       id: 'run-queued-1',
       status: 'queued',
       vendorId: 'V-INJ',
@@ -633,27 +625,27 @@ describe('GET /api/runs sorting and GET /api/runs/export CSV export', () => {
   it('filters GET /api/runs and GET /api/runs/export by decision=needs_attention across Flag for review and Request info', async () => {
     const srv = await startTestApp();
 
-    insertRun(srv.db, {
+    await insertRun(srv.db, {
       id: 'run-approve',
       decision: 'Approve',
       createdAt: '2026-05-01T10:00:00.000Z',
     });
-    insertRun(srv.db, {
+    await insertRun(srv.db, {
       id: 'run-flag',
       decision: 'Flag for review',
       createdAt: '2026-05-02T10:00:00.000Z',
     });
-    insertRun(srv.db, {
+    await insertRun(srv.db, {
       id: 'run-info',
       decision: 'Request info',
       createdAt: '2026-05-03T10:00:00.000Z',
     });
-    insertRun(srv.db, {
+    await insertRun(srv.db, {
       id: 'run-reject',
       decision: 'Reject',
       createdAt: '2026-05-04T10:00:00.000Z',
     });
-    insertRun(srv.db, {
+    await insertRun(srv.db, {
       id: 'run-failed',
       status: 'failed',
       decision: null,

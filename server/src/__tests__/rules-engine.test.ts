@@ -1,5 +1,5 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { testDatabaseUrl } from './postgres.js';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -10,7 +10,7 @@ import {
   type Vendor,
 } from '@volt/shared';
 import { REPO_ROOT } from '../config/env.js';
-import { openDatabase, type SqliteDb } from '../db/connection.js';
+import { openDatabase, type DbPool } from '../db/connection.js';
 import { runMigrations } from '../db/migrations.js';
 import { createRun, updateRun } from '../db/runs.repo.js';
 import { DEFAULT_SETTINGS, SEED_PURCHASE_ORDERS, SEED_VENDORS } from '../db/seed-data.js';
@@ -72,8 +72,8 @@ function makePriorRun(overrides: Partial<RunRecord> = {}): RunRecord {
     status: 'completed',
     origin: 'upload',
     file_name: 'prior.pdf',
-    file_path: 'uploads/prior.pdf',
-    file_hash: 'hash-prior',
+    uploaded_file_id: crypto.randomUUID(),
+    file_hash: 'a'.repeat(64),
     vendor_id: 'VND001',
     vendor_name_norm: 'northstar industrial supply',
     po_id: 'PO-2026-1001',
@@ -98,25 +98,19 @@ function makePriorRun(overrides: Partial<RunRecord> = {}): RunRecord {
 }
 
 describe('Deterministic rules engine', () => {
-  const tempDirs: string[] = [];
-  const dbs: SqliteDb[] = [];
+  const dbs: DbPool[] = [];
 
-  function createIsolatedSeededDb(): SqliteDb {
-    const tempDir = mkdtempSync(path.join(tmpdir(), 'volt-phase3-'));
-    tempDirs.push(tempDir);
-    const db = openDatabase(path.join(tempDir, 'test.db'));
+  async function createIsolatedSeededDb(): Promise<DbPool> {
+    const db = openDatabase(await testDatabaseUrl());
     dbs.push(db);
-    runMigrations(db);
-    seedReferenceData(db);
+    await runMigrations(db);
+    await seedReferenceData(db);
     return db;
   }
 
-  afterEach(() => {
+  afterEach(async () => {
     for (const db of dbs.splice(0)) {
-      db.close();
-    }
-    for (const dir of tempDirs.splice(0)) {
-      rmSync(dir, { recursive: true, force: true });
+      await db.end();
     }
   });
 
@@ -905,8 +899,8 @@ describe('Deterministic rules engine', () => {
   });
 
   describe('DB integration with bundled test pack and excludeRunId', () => {
-    it('evaluates all 10 Phase 2 ground_truth scenarios sequentially against SQLite and handles excludeRunId', () => {
-      const db = createIsolatedSeededDb();
+    it('evaluates all 10 Phase 2 ground_truth scenarios sequentially against PostgreSQL and handles excludeRunId', async () => {
+      const db = await createIsolatedSeededDb();
       const rawGroundTruth = readFileSync(
         path.join(REPO_ROOT, 'server', 'test-invoices', 'ground_truth.json'),
         'utf8',
@@ -921,22 +915,22 @@ describe('Deterministic rules engine', () => {
         const runId = `test-pack-${entry.scenario_id}`;
         runIdsByScenario[entry.scenario_id] = runId;
 
-        createRun(db, {
+        await createRun(db, {
           id: runId,
           origin: 'sample',
           file_name: entry.file_name,
-          file_path: `samples/${entry.file_name}`,
+          content: Buffer.from('%PDF-1.4'),
           settings_snapshot: DEFAULT_SETTINGS,
           created_at: `2026-11-28T10:00:0${String(Object.keys(decisionsByScenario).length)}.000Z`,
         });
 
-        const result = evaluateInvoiceFromDb(db, entry.expected_extracted, {
+        const result = await evaluateInvoiceFromDb(db, entry.expected_extracted, {
           currentRunId: runId,
           asOf: FIXED_AS_OF,
         });
         decisionsByScenario[entry.scenario_id] = result.decision;
 
-        updateRun(db, runId, {
+        await updateRun(db, runId, {
           status: 'completed',
           vendor_id: result.vendor_match.matched_vendor?.id ?? null,
           vendor_name_norm: result.normalised.vendor_name_norm,
@@ -1069,7 +1063,7 @@ describe('Deterministic rules engine', () => {
 
       // Re-evaluating Scenario 4a with currentRunId='test-pack-4a' excludes itself from cumulative PO billing and duplicates
       const s4a = scenarios.find((s) => s.scenario_id === '4a')!;
-      const reeval4a = evaluateInvoiceFromDb(db, s4a.expected_extracted, {
+      const reeval4a = await evaluateInvoiceFromDb(db, s4a.expected_extracted, {
         currentRunId: 'test-pack-4a',
         asOf: FIXED_AS_OF,
       });

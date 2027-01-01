@@ -3,7 +3,7 @@ import type {
   SettingsMap,
   VendorMatchResult,
 } from '@volt/shared';
-import type { SqliteDb } from '../../db/connection.js';
+import type { Database } from '../../db/connection.js';
 import { listVendors } from '../../db/vendors.repo.js';
 import { matchVendor } from '../../rules/vendor-match.js';
 
@@ -15,12 +15,12 @@ export interface VendorCheckStageResult {
 /**
  * Stage 4 (vendor_check): match normalised vendor against registered vendors via matchVendor.
  */
-export function runVendorCheckStage(
-  db: SqliteDb,
+export async function runVendorCheckStage(
+  db: Database,
   normalised: NormalisedInvoice,
   settings: SettingsMap,
-): VendorCheckStageResult {
-  const vendors = listVendors(db);
+): Promise<VendorCheckStageResult> {
+  const vendors = await listVendors(db);
   const vendorMatch = matchVendor(normalised, vendors, settings);
 
   return {

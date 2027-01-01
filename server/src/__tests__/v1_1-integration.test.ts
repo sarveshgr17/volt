@@ -1,5 +1,5 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { testDatabaseUrl } from './postgres.js';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import {
   V11GroundTruthSchema,
@@ -15,25 +15,17 @@ import { startServer, type StartedServer } from '../index.js';
 import type { GeminiTextClient } from '../services/gemini-client.js';
 
 const runningServers: StartedServer[] = [];
-const tempDirs: string[] = [];
 
 afterEach(async () => {
   while (runningServers.length > 0) {
     const srv = runningServers.pop();
     if (srv) await srv.close();
   }
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) rmSync(dir, { recursive: true, force: true });
-  }
 });
 
 describe('V1.1 End-to-End onboarding, pipeline matching, persistence, and demo reset', () => {
   it('completes vendor creation -> PO extraction & save -> real invoice pipeline approval -> restart persistence -> clean demo reset', async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), 'volt-v11-e2e-'));
-    tempDirs.push(dir);
-    const dbPath = path.join(dir, 'app.db');
-    const uploadDir = path.join(dir, 'uploads');
+    const dbUrl = await testDatabaseUrl();
 
     const v11Dir = path.join(REPO_ROOT, 'server', 'test-invoices', 'v1_1');
     const groundTruth = V11GroundTruthSchema.parse(
@@ -68,8 +60,7 @@ describe('V1.1 End-to-End onboarding, pipeline matching, persistence, and demo r
       host: '127.0.0.1',
       rawEnv: {
         NODE_ENV: 'test',
-        DATABASE_PATH: dbPath,
-        UPLOAD_DIR: uploadDir,
+        DATABASE_URL: dbUrl,
         GEMINI_API_KEY: 'mock-test-key',
         DEMO_MODE: 'true',
       },
@@ -97,13 +88,15 @@ describe('V1.1 End-to-End onboarding, pipeline matching, persistence, and demo r
       body: poForm,
     });
     expect(extractRes.status).toBe(200);
-    expect(countRuns(boot1.db)).toBe(0);
+    const { uploaded_file_id } = await extractRes.json() as { uploaded_file_id: string };
+    expect(await countRuns(boot1.db)).toBe(0);
 
     // 3. Save reviewed PO linking VND105
     const poSaveRes = await fetch(`${boot1.baseUrl}/api/purchase-orders`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        uploaded_file_id,
         po_reference: 'po 2026 3501',
         vendor_id: vendor.id,
         currency: 'USD',
@@ -153,7 +146,7 @@ describe('V1.1 End-to-End onboarding, pipeline matching, persistence, and demo r
     const { run: queuedRun } = (await createRunRes.json()) as { run: { id: string } };
     await boot1.pipelineQueue.waitForIdle();
 
-    const detail = getRunDetailById(boot1.db, queuedRun.id);
+    const detail = await getRunDetailById(boot1.db, queuedRun.id);
     expect(detail?.run.status).toBe('completed');
     expect(detail?.run.vendor_id).toBe('VND105');
     expect(detail?.run.po_id).toBe('PO-2026-3501');
@@ -161,7 +154,7 @@ describe('V1.1 End-to-End onboarding, pipeline matching, persistence, and demo r
     expect(detail?.run.risk_score).toBe(0);
 
     // PO ledger immediately reflects consumption ($7,128.00 billed, $0.00 remaining)
-    const livePo = getPurchaseOrderWithBalanceById(boot1.db, 'PO-2026-3501');
+    const livePo = await getPurchaseOrderWithBalanceById(boot1.db, 'PO-2026-3501');
     expect(livePo?.billed_cents).toBe(712_800);
     expect(livePo?.remaining_balance_cents).toBe(0);
 
@@ -188,8 +181,7 @@ describe('V1.1 End-to-End onboarding, pipeline matching, persistence, and demo r
       host: '127.0.0.1',
       rawEnv: {
         NODE_ENV: 'test',
-        DATABASE_PATH: dbPath,
-        UPLOAD_DIR: uploadDir,
+        DATABASE_URL: dbUrl,
         GEMINI_API_KEY: 'mock-test-key',
         DEMO_MODE: 'true',
       },
@@ -198,16 +190,21 @@ describe('V1.1 End-to-End onboarding, pipeline matching, persistence, and demo r
     });
     runningServers.push(boot2);
 
-    expect(listVendors(boot2.db).some((v) => v.id === 'VND105')).toBe(true);
-    expect(listPurchaseOrders(boot2.db).some((po) => po.id === 'PO-2026-3501')).toBe(true);
+    expect((await listVendors(boot2.db)).some((v) => v.id === 'VND105')).toBe(true);
+    expect((await listPurchaseOrders(boot2.db)).some((po) => po.id === 'PO-2026-3501')).toBe(true);
+
+    const poPdf = await fetch(boot2.baseUrl + '/api/purchase-orders/' + savedPo.id + '/file');
+    const invoicePdf = await fetch(boot2.baseUrl + '/api/runs/' + queuedRun.id + '/file');
+    expect(Buffer.from(await poPdf.arrayBuffer()).equals(poBytes)).toBe(true);
+    expect(Buffer.from(await invoicePdf.arrayBuffer()).equals(invBytes)).toBe(true);
 
     // 6. Demo reset removes user-created PO and vendor (in FK-safe order) while preserving seed records
     const resetRes = await fetch(`${boot2.baseUrl}/api/demo/reset`, { method: 'POST' });
     expect(resetRes.status).toBe(200);
-    expect(listVendors(boot2.db)).toHaveLength(13);
-    expect(listPurchaseOrders(boot2.db)).toHaveLength(13);
-    expect(listVendors(boot2.db).some((v) => v.id === 'VND105')).toBe(false);
-    expect(listPurchaseOrders(boot2.db).some((po) => po.id === 'PO-2026-3501')).toBe(false);
+    expect(await listVendors(boot2.db)).toHaveLength(13);
+    expect(await listPurchaseOrders(boot2.db)).toHaveLength(13);
+    expect((await listVendors(boot2.db)).some((v) => v.id === 'VND105')).toBe(false);
+    expect((await listPurchaseOrders(boot2.db)).some((po) => po.id === 'PO-2026-3501')).toBe(false);
 
     // 7. V1 Scenario 1 still approves cleanly after reset
     const s1Res = await fetch(`${boot2.baseUrl}/api/runs`, {
@@ -218,7 +215,7 @@ describe('V1.1 End-to-End onboarding, pipeline matching, persistence, and demo r
     expect(s1Res.status).toBe(202);
     const { run: s1Run } = (await s1Res.json()) as { run: { id: string } };
     await boot2.pipelineQueue.waitForIdle();
-    const s1Detail = getRunDetailById(boot2.db, s1Run.id);
+    const s1Detail = await getRunDetailById(boot2.db, s1Run.id);
     expect(s1Detail?.run.decision).toBe('Approve');
   });
 });

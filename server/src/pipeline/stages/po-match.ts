@@ -3,7 +3,7 @@ import type {
   PoMatchResult,
   VendorMatchResult,
 } from '@volt/shared';
-import type { SqliteDb } from '../../db/connection.js';
+import type { Database } from '../../db/connection.js';
 import { listPurchaseOrders } from '../../db/purchase-orders.repo.js';
 import { listVendors } from '../../db/vendors.repo.js';
 import { matchPurchaseOrder } from '../../rules/po-match.js';
@@ -16,14 +16,14 @@ export interface PoMatchStageResult {
 /**
  * Stage 5 (po_match): explicitly match single PO reference via matchPurchaseOrder.
  */
-export function runPoMatchStage(
-  db: SqliteDb,
+export async function runPoMatchStage(
+  db: Database,
   normalised: NormalisedInvoice,
   vendorMatch: VendorMatchResult,
   asOf: string,
-): PoMatchStageResult {
-  const purchaseOrders = listPurchaseOrders(db);
-  const vendors = listVendors(db);
+): Promise<PoMatchStageResult> {
+  const purchaseOrders = await listPurchaseOrders(db);
+  const vendors = await listVendors(db);
   const poMatch = matchPurchaseOrder(
     normalised,
     vendorMatch,

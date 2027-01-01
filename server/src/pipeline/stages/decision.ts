@@ -5,7 +5,7 @@ import type {
   RuleResult,
   VendorMatchResult,
 } from '@volt/shared';
-import type { SqliteDb } from '../../db/connection.js';
+import type { Database } from '../../db/connection.js';
 import { updateRun } from '../../db/runs.repo.js';
 import { decideOutcome, type DecisionOutcome } from '../../rules/decision.js';
 
@@ -17,8 +17,8 @@ export interface DecisionStageResult {
 /**
  * Stage 7 (decision): apply the decision table & risk score and persist run outcome + billed_lines.
  */
-export function runDecisionStage(
-  db: SqliteDb,
+export async function runDecisionStage(
+  db: Database,
   params: {
     runId: string;
     normalised: NormalisedInvoice;
@@ -27,7 +27,7 @@ export function runDecisionStage(
     rules: ReadonlyArray<RuleResult>;
     billedLines: ReadonlyArray<BilledLine>;
   },
-): DecisionStageResult {
+): Promise<DecisionStageResult> {
   const outcome = decideOutcome({
     vendorMatch: params.vendorMatch,
     poMatch: params.poMatch,
@@ -35,7 +35,7 @@ export function runDecisionStage(
     billedLines: params.billedLines,
   });
 
-  updateRun(db, params.runId, {
+  await updateRun(db, params.runId, {
     vendor_id: params.vendorMatch.matched_vendor?.id ?? null,
     vendor_name_norm: params.normalised.vendor_name_norm,
     po_id: params.poMatch.po?.id ?? null,

@@ -5,25 +5,15 @@ import path from 'node:path';
 import type express from 'express';
 import { createApp, type CreateAppOptions } from './app.js';
 import { loadEnv, REPO_ROOT, type AppEnv } from './config/env.js';
-import {
-  checkpointAndCloseDatabase,
-  ensureDirectoryExists,
-  openDatabase,
-  type SqliteDb,
-} from './db/connection.js';
+import { openDatabase, type DbPool } from './db/connection.js';
 import { verifyDatabaseStartup, type StartupVerificationResult } from './db/health.js';
 import { runMigrations } from './db/migrations.js';
 import { seedHistoryRunsIfEmpty, seedReferenceData } from './db/seed.js';
 import { isSiteLockEnabled } from './middleware/auth.js';
 import { PipelineEventBus } from './pipeline/event-bus.js';
-import {
-  AsyncMutex,
-  DEFAULT_PIPELINE_CONCURRENCY,
-  PipelineQueue,
-} from './pipeline/queue.js';
+import { AsyncMutex, DEFAULT_PIPELINE_CONCURRENCY, PipelineQueue } from './pipeline/queue.js';
 import { recoverInterruptedRuns, type RecoverySummary } from './pipeline/recovery.js';
 import { executePipelineRun, type PipelineRunnerDeps } from './pipeline/runner.js';
-import { purgeOrphanedUploadParts } from './services/intake-files.js';
 
 export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 10_000;
 
@@ -40,13 +30,12 @@ export interface StartServerOptions {
 
 export interface BootstrappedServer {
   env: AppEnv;
-  db: SqliteDb;
+  db: DbPool;
   verification: StartupVerificationResult;
   appliedMigrationsCount: number;
   eventBus: PipelineEventBus;
   pipelineQueue: PipelineQueue;
   recovery: RecoverySummary;
-  orphanedPartsRemoved: number;
   app: express.Express;
 }
 
@@ -59,24 +48,25 @@ export interface StartedServer extends BootstrappedServer {
 
 /**
  * Bootstrap all server runtime dependencies once:
- * open SQLite, verify startup, apply migrations and seed data,
+ * open PostgreSQL, verify startup, apply migrations and seed data,
  * create the single event bus and FIFO queue, recover interrupted runs once,
- * purge orphaned upload parts, and build the HTTP application.
+ * and build the HTTP application.
  */
-export function bootstrapServer(options: StartServerOptions = {}): BootstrappedServer {
+export async function bootstrapServer(
+  options: StartServerOptions = {},
+): Promise<BootstrappedServer> {
   const env = loadEnv(options.rawEnv);
 
   console.info(
     `[volt] Starting server (env=${env.nodeEnv}, primaryModel=${env.geminiModel}, fallbackModel=${env.geminiFallbackModel}, demoMode=${String(env.demoMode)}, sitePasswordEnabled=${String(isSiteLockEnabled(env))})`,
   );
 
-  ensureDirectoryExists(env.uploadDir);
-  const db = openDatabase(env.databasePath);
+  const db = openDatabase(env.databaseUrl);
   try {
-    const verification = verifyDatabaseStartup(db, env.uploadDir);
-    const appliedMigrations = runMigrations(db);
-    const referenceSeed = seedReferenceData(db);
-    const historySeed = seedHistoryRunsIfEmpty(db, {
+    const verification = await verifyDatabaseStartup(db);
+    const appliedMigrations = await runMigrations(db);
+    const referenceSeed = await seedReferenceData(db);
+    const historySeed = await seedHistoryRunsIfEmpty(db, {
       seedRunsPath:
         options.seedRunsPath ?? path.join(REPO_ROOT, 'server', 'data', 'seed_runs.json'),
     });
@@ -97,13 +87,11 @@ export function bootstrapServer(options: StartServerOptions = {}): BootstrappedS
         }),
       { concurrency: pipelineConcurrency },
     );
-    const recovery = recoverInterruptedRuns(db, pipelineQueue);
-    const orphanedPartsRemoved = purgeOrphanedUploadParts(env.uploadDir);
+    const recovery = await recoverInterruptedRuns(db, pipelineQueue);
 
     console.info(
-      `[volt] SQLite ready (journal=${verification.journalMode}, migrations=${String(appliedMigrations.length)}, ` +
-        `seed=${String(referenceSeed.vendorsInserted)}v/${String(referenceSeed.purchaseOrdersInserted)}po/${String(referenceSeed.settingsInserted)}s/${String(historySeed.inserted)}h, ` +
-        `recoveredFailed=${String(recovery.failedRunningRunIds.length)}, recoveredQueued=${String(recovery.reenqueuedRunIds.length)}, orphanedParts=${String(orphanedPartsRemoved)})`,
+      `[volt] PostgreSQL ready (migrations=${String(appliedMigrations.length)}, ` +
+        `seed=${String(referenceSeed.vendorsInserted)}v/${String(referenceSeed.purchaseOrdersInserted)}po/${String(referenceSeed.settingsInserted)}s/${String(historySeed.inserted)}h)`,
     );
 
     const app = createApp(
@@ -124,11 +112,10 @@ export function bootstrapServer(options: StartServerOptions = {}): BootstrappedS
       eventBus,
       pipelineQueue,
       recovery,
-      orphanedPartsRemoved,
       app,
     };
   } catch (err) {
-    db.close();
+    await db.end();
     throw err;
   }
 }
@@ -136,13 +123,10 @@ export function bootstrapServer(options: StartServerOptions = {}): BootstrappedS
 /**
  * Compose runtime dependencies and start listening for HTTP traffic.
  */
-export function startServer(options: StartServerOptions = {}): Promise<StartedServer> {
-  const runtime = bootstrapServer(options);
+export async function startServer(options: StartServerOptions = {}): Promise<StartedServer> {
+  const runtime = await bootstrapServer(options);
   const listenPort = options.port ?? runtime.env.port;
-  const shutdownTimeoutMs = Math.max(
-    0,
-    options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS,
-  );
+  const shutdownTimeoutMs = Math.max(0, options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS);
   const installSignalHandlers = options.installSignalHandlers ?? false;
 
   return new Promise((resolvePromise, rejectPromise) => {
@@ -161,38 +145,23 @@ export function startServer(options: StartServerOptions = {}): Promise<StartedSe
           return closePromise;
         }
 
-        closePromise = new Promise<void>((closeResolve, closeReject) => {
-          runtime.pipelineQueue.close();
-
-          const closeHttpServer = new Promise<Error | null>((resolveHttp) => {
-            server.close((err) => {
-              resolveHttp(err ?? null);
-            });
-            if (typeof server.closeIdleConnections === 'function') {
-              server.closeIdleConnections();
-            }
-            server.closeAllConnections();
-          });
-
-          void closeHttpServer.then(async (httpErr) => {
-            try {
-              await runtime.pipelineQueue.waitForIdle(shutdownTimeoutMs);
-            } finally {
-              checkpointAndCloseDatabase(runtime.db);
-              cleanupSignalListeners?.();
-            }
-
-            if (
-              httpErr &&
-              (httpErr as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING'
-            ) {
-              closeReject(httpErr);
-            } else {
-              closeResolve();
-            }
-          });
+        runtime.pipelineQueue.close();
+        const closeHttpServer = new Promise<Error | null>((resolveHttp) => {
+          server.close((err) => resolveHttp(err ?? null));
+          server.closeIdleConnections();
+          server.closeAllConnections();
         });
-
+        closePromise = closeHttpServer.then(async (httpErr) => {
+          try {
+            await runtime.pipelineQueue.waitForIdle(shutdownTimeoutMs);
+            if (httpErr && (httpErr as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING') {
+              throw httpErr;
+            }
+          } finally {
+            cleanupSignalListeners?.();
+            await runtime.db.end();
+          }
+        });
         return closePromise;
       };
 
@@ -221,10 +190,7 @@ export function startServer(options: StartServerOptions = {}): Promise<StartedSe
                   level: 'error',
                   event: 'server_shutdown_error',
                   signal,
-                  message:
-                    shutdownErr instanceof Error
-                      ? shutdownErr.message
-                      : 'Shutdown failure',
+                  message: shutdownErr instanceof Error ? shutdownErr.message : 'Shutdown failure',
                   timestamp: new Date().toISOString(),
                 }),
               );
@@ -257,10 +223,10 @@ export function startServer(options: StartServerOptions = {}): Promise<StartedSe
 
     const onStartupError = (err: Error): void => {
       runtime.pipelineQueue.close();
-      void runtime.pipelineQueue.waitForIdle(shutdownTimeoutMs).finally(() => {
-        checkpointAndCloseDatabase(runtime.db);
-        rejectPromise(err);
-      });
+      void runtime.pipelineQueue
+        .waitForIdle(shutdownTimeoutMs)
+        .finally(() => runtime.db.end())
+        .then(() => rejectPromise(err), rejectPromise);
     };
 
     server.once('error', onStartupError);
@@ -285,7 +251,7 @@ async function main(): Promise<void> {
 
 if (isDirectEntrypoint()) {
   void main().catch((err: unknown) => {
-    console.error('[volt] Fatal startup error:', err);
+    console.error('[volt] Fatal startup error', err instanceof Error ? err.name : 'Unknown error');
     process.exit(1);
   });
 }

@@ -4,161 +4,76 @@ import {
   type SettingKey,
   type SettingsMap,
 } from '@volt/shared';
-import type { SqliteDb } from './connection.js';
+import { OWNER_ID, transaction, type Database } from './connection.js';
 import { DEFAULT_SETTINGS } from './seed-data.js';
 
-interface SettingRow {
-  key: string;
-  value: string;
-  updated_at: string;
+export async function getAllSettings(db: Database): Promise<SettingsMap> {
+  const { rows } = await db.query<{ key: string; value: unknown }>(
+    'SELECT key,value FROM settings WHERE owner_id=$1',
+    [OWNER_ID],
+  );
+  const merged: Record<string, unknown> = { ...DEFAULT_SETTINGS };
+  for (const row of rows) merged[SettingKeySchema.parse(row.key)] = row.value;
+  return SettingsMapSchema.parse(merged);
 }
 
-/**
- * Read and validate all settings as a typed SettingsMap.
- */
-export function getAllSettings(db: SqliteDb): SettingsMap {
-  const rows = db
-    .prepare('SELECT key, value, updated_at FROM settings')
-    .all() as SettingRow[];
-
-  const rawMap: Record<string, unknown> = {};
-  for (const row of rows) {
-    const key = SettingKeySchema.safeParse(row.key);
-    if (key.success) {
-      rawMap[key.data] = JSON.parse(row.value) as unknown;
-    }
-  }
-
-  return SettingsMapSchema.parse(rawMap);
-}
-
-export function getSetting<K extends SettingKey>(
-  db: SqliteDb,
+export async function getSetting<K extends SettingKey>(
+  db: Database,
   key: K,
-): SettingsMap[K] {
-  const all = getAllSettings(db);
-  return all[key];
+): Promise<SettingsMap[K]> {
+  return (await getAllSettings(db))[key];
 }
 
 export class SettingsValidationError extends Error {
-  readonly status: number;
-  readonly code: string;
-  readonly details?: unknown;
-
-  constructor(status: number, code: string, message: string, details?: unknown) {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+    readonly details?: unknown,
+  ) {
     super(message);
     this.name = 'SettingsValidationError';
-    this.status = status;
-    this.code = code;
-    this.details = details;
   }
 }
 
-function readMergedSettingsRows(db: SqliteDb): Record<string, unknown> {
-  const existingRows = db
-    .prepare('SELECT key, value, updated_at FROM settings')
-    .all() as SettingRow[];
-
-  const merged: Record<string, unknown> = { ...DEFAULT_SETTINGS };
-  for (const row of existingRows) {
-    const parsedKey = SettingKeySchema.safeParse(row.key);
-    if (parsedKey.success) {
-      merged[parsedKey.data] = JSON.parse(row.value) as unknown;
-    }
-  }
-  return merged;
-}
-
-function writeSettingsMap(
-  db: SqliteDb,
-  validated: SettingsMap,
+export async function writeSettings(
+  db: Database,
+  settings: SettingsMap,
   updatedAt: string,
-): void {
-  const stmt = db.prepare(
-    `INSERT INTO settings (key, value, updated_at)
-     VALUES (?, ?, ?)
-     ON CONFLICT(key) DO UPDATE SET
-       value = excluded.value,
-       updated_at = excluded.updated_at`,
+  seed = false,
+) {
+  const result = await db.query(
+    `INSERT INTO settings(owner_id,key,value,updated_at)
+     SELECT $1,key,value,$3 FROM jsonb_each($2::jsonb)
+     ON CONFLICT(owner_id,key) DO ` +
+      (seed ? 'NOTHING' : 'UPDATE SET value=excluded.value,updated_at=excluded.updated_at'),
+    [OWNER_ID, settings, updatedAt],
   );
-
-  for (const key of SettingKeySchema.options) {
-    stmt.run(key, JSON.stringify(validated[key]), updatedAt);
-  }
+  return result.rowCount ?? 0;
 }
 
-/**
- * Update one or more settings transactionally after validating the resulting map.
- */
-export function upsertSettings(
-  db: SqliteDb,
+export async function upsertSettings(
+  db: Database,
   patch: Partial<SettingsMap>,
-  updatedAt: string = new Date().toISOString(),
-): SettingsMap {
-  const tx = db.transaction((): SettingsMap => {
-    const merged = readMergedSettingsRows(db);
-
-    for (const [key, val] of Object.entries(patch)) {
-      if (val !== undefined) {
-        merged[key] = val;
-      }
-    }
-
-    const validated = SettingsMapSchema.parse(merged);
-    writeSettingsMap(db, validated, updatedAt);
-    return validated;
-  });
-
-  return tx();
-}
-
-/**
- * Validate cross-field threshold invariants against current DB settings and persist updates atomically.
- */
-export function updateSettingsValidated(
-  db: SqliteDb,
-  patch: Partial<SettingsMap>,
-  updatedAt: string = new Date().toISOString(),
-): SettingsMap {
-  const tx = db.transaction((): SettingsMap => {
-    const merged = readMergedSettingsRows(db);
-
-    for (const [key, val] of Object.entries(patch)) {
-      if (val !== undefined) {
-        merged[key] = val;
-      }
-    }
-
-    const validated = SettingsMapSchema.parse(merged);
-    if (
-      validated.vendor_match_lookalike_threshold >=
-      validated.vendor_match_probable_threshold
-    ) {
+  updatedAt = new Date().toISOString(),
+) {
+  return transaction(db, async (client) => {
+    const settings = SettingsMapSchema.parse({ ...(await getAllSettings(client)), ...patch });
+    if (settings.vendor_match_lookalike_threshold >= settings.vendor_match_probable_threshold) {
       throw new SettingsValidationError(
         400,
         'INVALID_REQUEST',
         'vendor_match_lookalike_threshold must be strictly less than vendor_match_probable_threshold',
       );
     }
-
-    writeSettingsMap(db, validated, updatedAt);
-    return validated;
+    await writeSettings(client, settings, updatedAt);
+    return settings;
   });
-
-  return tx.immediate();
 }
 
-/**
- * Restore all settings keys to their specification defaults.
- */
-export function restoreDefaultSettings(
-  db: SqliteDb,
-  updatedAt: string = new Date().toISOString(),
-): SettingsMap {
-  const tx = db.transaction((): SettingsMap => {
-    writeSettingsMap(db, DEFAULT_SETTINGS, updatedAt);
-    return { ...DEFAULT_SETTINGS };
-  });
+export const updateSettingsValidated = upsertSettings;
 
-  return tx();
+export async function restoreDefaultSettings(db: Database, updatedAt = new Date().toISOString()) {
+  await writeSettings(db, DEFAULT_SETTINGS, updatedAt);
+  return { ...DEFAULT_SETTINGS };
 }

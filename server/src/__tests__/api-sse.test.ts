@@ -1,16 +1,7 @@
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { testDatabaseUrl } from './postgres.js';
+import { existsSync, readFileSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PDFDocument } from 'pdf-lib';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -31,7 +22,7 @@ import {
 } from '@volt/shared';
 import { createApp, type CreateAppOptions } from '../app.js';
 import { loadEnv, REPO_ROOT, type AppEnv } from '../config/env.js';
-import { openDatabase, type SqliteDb } from '../db/connection.js';
+import { openDatabase, type DbPool } from '../db/connection.js';
 import { runMigrations } from '../db/migrations.js';
 import { createRun, getRunById, updateRun } from '../db/runs.repo.js';
 import { DEFAULT_SETTINGS } from '../db/seed-data.js';
@@ -43,7 +34,6 @@ import { PipelineQueue } from '../pipeline/queue.js';
 import { recoverInterruptedRuns } from '../pipeline/recovery.js';
 import { executePipelineRun } from '../pipeline/runner.js';
 import type { GeminiTextClient } from '../services/gemini-client.js';
-import { purgeOrphanedUploadParts } from '../services/intake-files.js';
 
 const FIXED_AS_OF = '2026-11-28';
 
@@ -113,22 +103,15 @@ async function readRunSseUntilDone(
 }
 
 describe('Express API, SSE, file security, upload cleanup, and rate limiting', () => {
-  const tempDirs: string[] = [];
-  const dbs: SqliteDb[] = [];
+  const dbs: DbPool[] = [];
   const servers: RunningServer[] = [];
 
-  function createEnvAndDb(envOverrides: Record<string, string | undefined> = {}): {
-    tempDir: string;
-    uploadDir: string;
+  async function createEnvAndDb(envOverrides: Record<string, string | undefined> = {}): Promise<{
     env: AppEnv;
-    db: SqliteDb;
-  } {
-    const tempDir = mkdtempSync(path.join(tmpdir(), 'volt-p4-api-'));
-    tempDirs.push(tempDir);
-    const uploadDir = path.join(tempDir, 'uploads');
+    db: DbPool;
+  }> {
     const env = loadEnv({
-      DATABASE_PATH: path.join(tempDir, 'app.db'),
-      UPLOAD_DIR: uploadDir,
+      DATABASE_URL: await testDatabaseUrl(),
       GEMINI_API_KEY: 'test-key',
       GEMINI_MODEL: 'gemini-3.5-flash-lite',
       GEMINI_FALLBACK_MODEL: 'gemini-3.1-flash-lite',
@@ -136,15 +119,15 @@ describe('Express API, SSE, file security, upload cleanup, and rate limiting', (
       NODE_ENV: 'test',
       ...envOverrides,
     });
-    const db = openDatabase(env.databasePath);
+    const db = openDatabase(env.databaseUrl);
     dbs.push(db);
-    runMigrations(db);
-    seedReferenceData(db);
-    return { tempDir, uploadDir, env, db };
+    await runMigrations(db);
+    await seedReferenceData(db);
+    return { env, db };
   }
 
-  function createWiredApp(
-    db: SqliteDb,
+  async function createWiredApp(
+    db: DbPool,
     env: AppEnv,
     config: {
       geminiClient?: GeminiTextClient;
@@ -163,7 +146,7 @@ describe('Express API, SSE, file security, upload cleanup, and rate limiting', (
       }),
     );
     if (config.runBootRecovery) {
-      recoverInterruptedRuns(db, pipelineQueue);
+      await recoverInterruptedRuns(db, pipelineQueue);
     }
     const app = createApp(
       { db, env, pipelineQueue, eventBus },
@@ -177,11 +160,56 @@ describe('Express API, SSE, file security, upload cleanup, and rate limiting', (
       await srv.close();
     }
     for (const db of dbs.splice(0)) {
-      db.close();
+      await db.end();
     }
-    for (const dir of tempDirs.splice(0)) {
-      rmSync(dir, { recursive: true, force: true });
-    }
+  });
+
+  it('M1 rejects invalid PDFs and one byte over 10 MB, and retrieves exactly 10 MB after restart', async () => {
+    const { db, env } = await createEnvAndDb();
+    const serve = async (pool: DbPool) => {
+      const srv = await listenOnLocalhost(
+        createApp({
+          db: pool,
+          env,
+          pipelineQueue: new PipelineQueue(async () => {}),
+          eventBus: new PipelineEventBus(),
+        }),
+      );
+      servers.push(srv);
+      return srv.baseUrl;
+    };
+    const base = await serve(db);
+    const settings = await fetch(base + '/api/settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ max_upload_size_mb: 11 }),
+    });
+    expect(settings.status).toBe(400);
+    const send = (bytes: Buffer) => {
+      const body = new FormData();
+      body.append(
+        'file',
+        new Blob([new Uint8Array(bytes)], { type: 'application/pdf' }),
+        'source.pdf',
+      );
+      return fetch(base + '/api/runs', { method: 'POST', body });
+    };
+    expect((await send(Buffer.from('%PDF-garbage'))).status).toBe(422);
+    expect((await send(Buffer.alloc(10_485_761))).status).toBe(413);
+    expect((await db.query('SELECT id FROM uploaded_files')).rows).toHaveLength(0);
+    const exact = Buffer.alloc(10_485_760, 32);
+    (await createMinimalPdfBytes()).copy(exact);
+    const response = await send(exact);
+    expect(response.status).toBe(202);
+    const { run } = CreateRunResponseSchema.parse(await response.json());
+    expect(run).not.toHaveProperty('file_path');
+    await servers.pop()?.close();
+    await dbs.pop()?.end();
+    const reopened = openDatabase(env.databaseUrl);
+    dbs.push(reopened);
+    const pdf = await fetch((await serve(reopened)) + '/api/runs/' + run.id + '/file');
+    expect(pdf.headers.get('cache-control')).toBe('private, no-store');
+    expect(Buffer.from(await pdf.arrayBuffer()).equals(exact)).toBe(true);
   });
 
   it('runs all 10 Phase 2 PDFs end-to-end through POST /api/runs, streams ordered SSE events, enforces concurrency 1, and serves exact PDFs', async () => {
@@ -216,8 +244,8 @@ describe('Express API, SSE, file security, upload cleanup, and rate limiting', (
       },
     };
 
-    const { env, db } = createEnvAndDb();
-    const { app } = createWiredApp(db, env, {
+    const { env, db } = await createEnvAndDb();
+    const { app } = await createWiredApp(db, env, {
       geminiClient: mockGeminiClient,
       asOf: FIXED_AS_OF,
       appOptions: { sseHeartbeatIntervalMs: 12 },
@@ -293,7 +321,7 @@ describe('Express API, SSE, file security, upload cleanup, and rate limiting', (
     expect(fileRes.headers.get('content-type')).toContain('application/pdf');
     expect(fileRes.headers.get('x-content-type-options')).toBe('nosniff');
     expect(fileRes.headers.get('x-frame-options')).toBe('SAMEORIGIN');
-    expect(fileRes.headers.get('cache-control')).toBe('no-store');
+    expect(fileRes.headers.get('cache-control')).toBe('private, no-store');
     expect(fileRes.headers.get('content-disposition')).toContain('inline; filename="scenario-1.pdf"');
     const streamedBytes = Buffer.from(await fileRes.arrayBuffer());
     const diskBytes = readFileSync(
@@ -330,12 +358,12 @@ describe('Express API, SSE, file security, upload cleanup, and rate limiting', (
     expect(stats.by_decision['Request info']).toBe(2);
   });
 
-  it('enforces upload validation boundaries (413, 400, Stage 1 intake failure, duplicate upload rerun) and file-download sandbox security', async () => {
+  it('enforces upload validation boundaries (413, 415, invalid signature, duplicate upload rerun) and file-download sandbox security', async () => {
     const validPdf = await createMinimalPdfBytes();
-    const { tempDir, uploadDir, env, db } = createEnvAndDb();
+    const { env, db } = await createEnvAndDb();
 
     // Limit upload size to 1 MB for 413 test
-    upsertSettings(db, { max_upload_size_mb: 1 });
+    await upsertSettings(db, { max_upload_size_mb: 1 });
 
     let cacheBypassCounter = 0;
     const mockClient: GeminiTextClient = {
@@ -359,7 +387,7 @@ describe('Express API, SSE, file security, upload cleanup, and rate limiting', (
       },
     };
 
-    const { app } = createWiredApp(db, env, {
+    const { app } = await createWiredApp(db, env, {
       geminiClient: mockClient,
       asOf: FIXED_AS_OF,
     });
@@ -378,18 +406,18 @@ describe('Express API, SSE, file security, upload cleanup, and rate limiting', (
     const err413 = ApiErrorSchema.parse(await res413.json());
     expect(err413.error.code).toBe('FILE_TOO_LARGE');
 
-    // 2. Non-PDF MIME -> HTTP 400; Non-.pdf extension -> HTTP 400
+    // 2. Non-PDF MIME -> HTTP 415; Non-.pdf extension -> HTTP 415
     const badMimeForm = new FormData();
     badMimeForm.append('file', toUploadBlob(validPdf, 'image/png'), 'invoice.pdf');
     const resBadMime = await fetch(`${srv.baseUrl}/api/runs`, { method: 'POST', body: badMimeForm });
-    expect(resBadMime.status).toBe(400);
+    expect(resBadMime.status).toBe(415);
 
     const badExtForm = new FormData();
     badExtForm.append('file', new Blob(['hello'], { type: 'application/pdf' }), 'invoice.txt');
     const resBadExt = await fetch(`${srv.baseUrl}/api/runs`, { method: 'POST', body: badExtForm });
-    expect(resBadExt.status).toBe(400);
+    expect(resBadExt.status).toBe(415);
 
-    // 3. Invalid magic bytes .pdf accepted at HTTP boundary -> creates Failed run in Stage 1 (intake)
+    // 3. Invalid magic bytes rejected before creating a run
     const bogusPdfForm = new FormData();
     bogusPdfForm.append(
       'file',
@@ -397,15 +425,8 @@ describe('Express API, SSE, file security, upload cleanup, and rate limiting', (
       '../../evil/../../fake.pdf',
     );
     const bogusPost = await fetch(`${srv.baseUrl}/api/runs`, { method: 'POST', body: bogusPdfForm });
-    expect(bogusPost.status).toBe(202);
-    const bogusCreated = CreateRunResponseSchema.parse(await bogusPost.json());
-    expect(bogusCreated.run.file_name).toBe('fake.pdf');
-    expect(bogusCreated.run.file_path.startsWith(uploadDir)).toBe(true);
-    expect(bogusCreated.run.file_path).not.toContain('evil');
-
-    const bogusSse = await readRunSseUntilDone(`${srv.baseUrl}/api/runs/${bogusCreated.run.id}/events`);
-    expect(bogusSse.events[bogusSse.events.length - 1]?.type).toBe('run_failed');
-    expect(getRunById(db, bogusCreated.run.id)?.status).toBe('failed');
+    expect(bogusPost.status).toBe(415);
+    expect((await db.query('SELECT * FROM runs')).rowCount).toBe(0);
 
     // 4. Duplicate PDF uploads: both create runs, cache reused, second run rejected as duplicate
     const s1Bytes = readFileSync(
@@ -423,40 +444,19 @@ describe('Express API, SSE, file security, upload cleanup, and rate limiting', (
     }
     expect(cacheBypassCounter).toBe(1);
 
-    // 5. File security: block access outside env.uploadDir & server/test-invoices (including server/data & symlinks)
-    const forbiddenDataDir = path.join(tempDir, 'data');
-    mkdirSync(forbiddenDataDir, { recursive: true });
-    const forbiddenPdf = path.join(forbiddenDataDir, 'internal-seed.pdf');
-    writeFileSync(forbiddenPdf, validPdf);
-
-    createRun(db, {
-      id: 'run-outside-root',
-      origin: 'upload',
-      file_name: 'internal-seed.pdf',
-      file_path: forbiddenPdf,
-      settings_snapshot: DEFAULT_SETTINGS,
-    });
-    const forbiddenRes = await fetch(`${srv.baseUrl}/api/runs/run-outside-root/file`);
-    expect(forbiddenRes.status).toBe(403);
-
-    const symlinkPath = path.join(uploadDir, 'escape-link.pdf');
-    symlinkSync(forbiddenPdf, symlinkPath);
-    createRun(db, {
-      id: 'run-symlink-escape',
-      origin: 'upload',
-      file_name: 'escape-link.pdf',
-      file_path: symlinkPath,
-      settings_snapshot: DEFAULT_SETTINGS,
-    });
-    const symlinkRes = await fetch(`${srv.baseUrl}/api/runs/run-symlink-escape/file`);
-    expect(symlinkRes.status).toBe(403);
+    const stored = await createRun(db,{id:'safe',origin:'upload',file_name:'../../evil/"unsafe".pdf',
+      content: validPdf, settings_snapshot: DEFAULT_SETTINGS});
+    const file = await fetch(`${srv.baseUrl}/api/runs/${stored.id}/file`);
+    expect(file.headers.get('content-disposition')).toBe('inline; filename="_unsafe_.pdf"');
+    expect(Buffer.from(await file.arrayBuffer()).equals(validPdf)).toBe(true);
+    expect((await fetch(`${srv.baseUrl}/api/runs/missing/file`)).status).toBe(404);
   });
 
   it('streams SSE heartbeats, handles client disconnects cleanly, recovers on app boot, and enforces reset auth & 409 lock', async () => {
     const validPdf = await createMinimalPdfBytes();
 
     // 1. Verify SSE heartbeat + client disconnect cleanup while Stage 2 waits
-    const { uploadDir, env, db } = createEnvAndDb({
+    const { env, db } = await createEnvAndDb({
       DEMO_MODE: 'false',
       ADMIN_SECRET: 'super-admin-token-42',
     });
@@ -490,19 +490,16 @@ describe('Express API, SSE, file security, upload cleanup, and rate limiting', (
     };
 
     // Pre-populate an interrupted running run before booting app
-    mkdirSync(uploadDir, { recursive: true });
-    const interruptedPdf = path.join(uploadDir, 'interrupted.pdf');
-    writeFileSync(interruptedPdf, validPdf);
-    createRun(db, {
+    await createRun(db, {
       id: 'pre-boot-interrupted',
       status: 'running',
       origin: 'upload',
       file_name: 'interrupted.pdf',
-      file_path: interruptedPdf,
+      content: validPdf,
       settings_snapshot: DEFAULT_SETTINGS,
     });
 
-    const { app } = createWiredApp(db, env, {
+    const { app } = await createWiredApp(db, env, {
       geminiClient: slowMock,
       asOf: FIXED_AS_OF,
       appOptions: { sseHeartbeatIntervalMs: 15 },
@@ -512,7 +509,7 @@ describe('Express API, SSE, file security, upload cleanup, and rate limiting', (
     servers.push(srv);
 
     // Boot recovery already marked pre-existing 'running' run as failed before HTTP requests run
-    expect(getRunById(db, 'pre-boot-interrupted')?.status).toBe('failed');
+    expect((await getRunById(db, 'pre-boot-interrupted'))?.status).toBe('failed');
 
     // Unauthenticated POST /api/runs is blocked when ADMIN_SECRET is set
     const unauthPost = await fetch(`${srv.baseUrl}/api/runs`, {
@@ -595,17 +592,17 @@ describe('Express API, SSE, file security, upload cleanup, and rate limiting', (
     expect(okReset.status).toBe(200);
     const resetBody = DemoResetResponseSchema.parse(await okReset.json());
     expect(resetBody.runs_cleared).toBe(true);
-    expect(resetBody.uploaded_files_deleted).toBe(1);
+    expect(resetBody.uploaded_files_deleted).toBe(2);
 
     // Sample PDFs in server/test-invoices MUST remain intact after reset
     expect(
       existsSync(path.join(REPO_ROOT, 'server', 'test-invoices', 'scenario-1.pdf')),
     ).toBe(true);
-    expect(existsSync(interruptedPdf)).toBe(false);
+    expect((await db.query('SELECT id FROM uploaded_files')).rowCount).toBe(0);
 
     // Fails closed with 403 when DEMO_MODE=false and ADMIN_SECRET is unset
-    const noSecretCtx = createEnvAndDb({ DEMO_MODE: 'false', ADMIN_SECRET: '' });
-    const { app: appNoSecret } = createWiredApp(noSecretCtx.db, noSecretCtx.env);
+    const noSecretCtx = await createEnvAndDb({ DEMO_MODE: 'false', ADMIN_SECRET: '' });
+    const { app: appNoSecret } = await createWiredApp(noSecretCtx.db, noSecretCtx.env);
     const srvNoSecret = await listenOnLocalhost(appNoSecret);
     servers.push(srvNoSecret);
     const forbiddenReset = await fetch(`${srvNoSecret.baseUrl}/api/demo/reset`, {
@@ -613,31 +610,20 @@ describe('Express API, SSE, file security, upload cleanup, and rate limiting', (
       headers: { Authorization: 'Bearer anything' },
     });
     expect(forbiddenReset.status).toBe(403);
-    updateRun(noSecretCtx.db, createRun(noSecretCtx.db, {
+    await updateRun(noSecretCtx.db, (await createRun(noSecretCtx.db, {
       id: 'smoke-row',
       origin: 'upload',
       file_name: 'a.pdf',
-      file_path: path.join(noSecretCtx.uploadDir, 'a.pdf'),
+      content: Buffer.from('%PDF-1.4'),
       settings_snapshot: DEFAULT_SETTINGS,
-    }).id, { status: 'failed' });
+    })).id, { status: 'failed' });
   });
 
-  it('cleans up aborted partial upload .part files and sweeps orphaned .upload-*.part on boot & reset without deleting finalized PDFs', async () => {
-    const tempDir = mkdtempSync(path.join(tmpdir(), 'volt-p6-boot-'));
-    tempDirs.push(tempDir);
-    const uploadDir = path.join(tempDir, 'uploads');
-    mkdirSync(uploadDir, { recursive: true });
-    const dbPath = path.join(tempDir, 'app.db');
-    const orphanedPart = path.join(uploadDir, '.upload-orphan-123.part');
-    const finalizedPdf = path.join(uploadDir, 'existing-run-final.pdf');
-    writeFileSync(orphanedPart, 'partial upload bytes');
-    writeFileSync(finalizedPdf, '%PDF-1.4\n%%EOF\n');
-
-    // Composition-root boot deletes .upload-*.part while preserving finalized PDFs
+  it('persists no files or runs for an aborted multipart request', async () => {
+    const dbUrl = await testDatabaseUrl();
     const srv = await startServer({
       rawEnv: {
-        DATABASE_PATH: dbPath,
-        UPLOAD_DIR: uploadDir,
+        DATABASE_URL: dbUrl,
         DEMO_MODE: 'true',
         GEMINI_API_KEY: 'test-key-never-leak',
         NODE_ENV: 'test',
@@ -646,10 +632,6 @@ describe('Express API, SSE, file security, upload cleanup, and rate limiting', (
       port: 0,
     });
     servers.push(srv);
-    expect(srv.orphanedPartsRemoved).toBe(1);
-    expect(existsSync(orphanedPart)).toBe(false);
-    expect(existsSync(finalizedPdf)).toBe(true);
-
     // Abort a multipart upload mid-stream before final boundary arrives
     await new Promise<void>((resolveAbort) => {
       const boundary = '----VoltAbortBoundary';
@@ -677,29 +659,12 @@ describe('Express API, SSE, file security, upload cleanup, and rate limiting', (
       }, 30);
     });
 
-    // Allow Multer/Busboy close callback to flush briefly, then confirm zero .upload-*.part survive
-    let survivingParts: string[] = [];
-    for (let i = 0; i < 20; i += 1) {
-      survivingParts = readdirSync(uploadDir).filter((name) => name.startsWith('.upload-') && name.endsWith('.part'));
-      if (survivingParts.length === 0) break;
-      await new Promise((r) => setTimeout(r, 20));
-    }
-    expect(survivingParts).toEqual([]);
-
-    // Recreate another orphan .part and verify demo reset clears it AND finalized uploads cleanly while preserving test-invoices samples
-    const orphan2 = path.join(uploadDir, '.upload-orphan-reset.part');
-    writeFileSync(orphan2, 'stale part');
-    const resetRes = await fetch(`${srv.baseUrl}/api/demo/reset`, { method: 'POST' });
-    expect(resetRes.status).toBe(200);
-    expect(existsSync(orphan2)).toBe(false);
-    expect(existsSync(finalizedPdf)).toBe(false);
-    expect(purgeOrphanedUploadParts(path.join(tempDirs[0] ?? '', 'missing-dir'))).toBe(0);
-    expect(existsSync(path.join(REPO_ROOT, 'server', 'test-invoices', 'scenario-1.pdf'))).toBe(true);
+    expect((await srv.db.query('SELECT id FROM uploaded_files')).rowCount).toBe(0);
+    expect((await srv.db.query('SELECT id FROM runs')).rowCount).toBe(0);
   });
 
   it('enforces separate IP-based sliding-window rate limits for POST /api/runs and POST /api/demo/reset ignoring spoofed X-Forwarded-For headers', async () => {
-    const { uploadDir, db, env } = createEnvAndDb({ GEMINI_API_KEY: 'test-key-never-leak' });
-    mkdirSync(uploadDir, { recursive: true });
+    const { db, env } = await createEnvAndDb({ GEMINI_API_KEY: 'test-key-never-leak' });
     let clockMs = 1_000_000;
 
     const app = createApp(

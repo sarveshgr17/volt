@@ -1,13 +1,11 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
+import { testDatabaseUrl } from './postgres.js';
 import type { AddressInfo } from 'node:net';
 import { PDFDocument } from 'pdf-lib';
 import { afterEach, describe, expect, it } from 'vitest';
 import { HealthResponseSchema, type ExtractedInvoice } from '@volt/shared';
 import { createApp } from '../app.js';
 import { loadEnv } from '../config/env.js';
-import { ensureDirectoryExists, openDatabase, type SqliteDb } from '../db/connection.js';
+import { openDatabase, type DbPool } from '../db/connection.js';
 import { runMigrations } from '../db/migrations.js';
 import { getPurchaseOrderBillingLedger } from '../db/purchase-orders.repo.js';
 import { createRun, getRunById, getRunStats, updateRun } from '../db/runs.repo.js';
@@ -57,8 +55,7 @@ async function createMinimalPdf(label: string): Promise<Buffer> {
 }
 
 describe('D3: server composition root and HTTP app separation', () => {
-  const tempDirs: string[] = [];
-  const dbs: SqliteDb[] = [];
+  const dbs: DbPool[] = [];
   const closers: Array<() => Promise<void>> = [];
 
   afterEach(async () => {
@@ -66,47 +63,39 @@ describe('D3: server composition root and HTTP app separation', () => {
       await close();
     }
     for (const db of dbs.splice(0)) {
-      db.close();
-    }
-    for (const dir of tempDirs.splice(0)) {
-      rmSync(dir, { recursive: true, force: true });
+      await db.end();
     }
   });
 
   it('keeps createApp limited to HTTP construction without running recovery or creating a duplicate queue, and serves /api/health on a cleanly migrated DB', async () => {
-    const tempDir = mkdtempSync(path.join(tmpdir(), 'volt-d3-http-'));
-    tempDirs.push(tempDir);
 
-    const dbPath = path.join(tempDir, 'app.db');
-    const uploadDir = path.join(tempDir, 'uploads');
-    ensureDirectoryExists(uploadDir);
+    const dbUrl = await testDatabaseUrl();
 
     const env = loadEnv({
-      DATABASE_PATH: dbPath,
-      UPLOAD_DIR: uploadDir,
+      DATABASE_URL: dbUrl,
       DEMO_MODE: 'true',
       NODE_ENV: 'test',
     });
 
-    const db = openDatabase(env.databasePath);
+    const db = openDatabase(env.databaseUrl);
     dbs.push(db);
-    runMigrations(db);
-    seedReferenceData(db);
+    await runMigrations(db);
+    await seedReferenceData(db);
 
-    createRun(db, {
+    await createRun(db, {
       id: 'untouched-running',
       status: 'running',
       origin: 'upload',
       file_name: 'a.pdf',
-      file_path: path.join(uploadDir, 'a.pdf'),
+      content: Buffer.from('%PDF-1.4'),
       settings_snapshot: DEFAULT_SETTINGS,
     });
-    createRun(db, {
+    await createRun(db, {
       id: 'untouched-queued',
       status: 'queued',
       origin: 'upload',
       file_name: 'b.pdf',
-      file_path: path.join(uploadDir, 'b.pdf'),
+      content: Buffer.from('%PDF-1.4'),
       settings_snapshot: DEFAULT_SETTINGS,
     });
 
@@ -115,8 +104,8 @@ describe('D3: server composition root and HTTP app separation', () => {
     const app = createApp({ db, env, pipelineQueue, eventBus });
 
     // Observable proof: createApp neither mutated persisted runs nor enqueued anything
-    expect(getRunById(db, 'untouched-running')?.status).toBe('running');
-    expect(getRunById(db, 'untouched-queued')?.status).toBe('queued');
+    expect((await getRunById(db, 'untouched-running'))?.status).toBe('running');
+    expect((await getRunById(db, 'untouched-queued'))?.status).toBe('queued');
     expect(pipelineQueue.getSnapshot()).toEqual({ activeRunId: null, queuedRunIds: [] });
 
     const server = await new Promise<import('node:http').Server>((resolve) => {
@@ -139,20 +128,17 @@ describe('D3: server composition root and HTTP app separation', () => {
     const body = HealthResponseSchema.parse(await res.json());
     expect(body.ok).toBe(true);
     expect(body.db).toBe('ok');
-    expect(body.wal).toBe(true);
+    expect(body).not.toHaveProperty('wal');
   });
 
   it('boots cleanly from index.ts on an empty migrated database, serves /api/health, and does not attach process signal handlers on import', async () => {
-    const tempDir = mkdtempSync(path.join(tmpdir(), 'volt-d3-fresh-'));
-    tempDirs.push(tempDir);
 
     const sigintBefore = process.listenerCount('SIGINT');
     const sigtermBefore = process.listenerCount('SIGTERM');
 
     const started: StartedServer = await startServer({
       rawEnv: {
-        DATABASE_PATH: path.join(tempDir, 'fresh.db'),
-        UPLOAD_DIR: path.join(tempDir, 'uploads'),
+        DATABASE_URL: await testDatabaseUrl(),
         DEMO_MODE: 'true',
         NODE_ENV: 'test',
       },
@@ -174,43 +160,28 @@ describe('D3: server composition root and HTTP app separation', () => {
     const health = HealthResponseSchema.parse(await healthRes.json());
     expect(health.ok).toBe(true);
     expect(health.db).toBe('ok');
-    expect(health.wal).toBe(true);
+    expect(health).not.toHaveProperty('wal');
   });
 
   it('executes recovery exactly once through the single shared queue on index.ts boot without duplicate execution or duplicate billing', async () => {
-    const tempDir = mkdtempSync(path.join(tmpdir(), 'volt-d3-once-'));
-    tempDirs.push(tempDir);
 
-    const dbPath = path.join(tempDir, 'boot.db');
-    const uploadDir = path.join(tempDir, 'uploads');
-    mkdirSync(uploadDir, { recursive: true });
-
-    const orphanedPart = path.join(uploadDir, '.upload-boot-leftover.part');
-    writeFileSync(orphanedPart, 'incomplete stream');
-
-    const pdfRunning = path.join(uploadDir, 'running.pdf');
-    const pdfOlder = path.join(uploadDir, 'queued-older.pdf');
-    const pdfNewer = path.join(uploadDir, 'queued-newer.pdf');
-    writeFileSync(pdfRunning, await createMinimalPdf('running-pdf'));
-    writeFileSync(pdfOlder, await createMinimalPdf('older-pdf'));
-    writeFileSync(pdfNewer, await createMinimalPdf('newer-pdf'));
-
+    const dbUrl = await testDatabaseUrl();
     // Pre-populate database with one interrupted running run and two queued runs (inserted out of chronological order)
-    const preDb = openDatabase(dbPath);
-    runMigrations(preDb);
-    seedReferenceData(preDb);
+    const preDb = openDatabase(dbUrl);
+    await runMigrations(preDb);
+    await seedReferenceData(preDb);
 
-    createRun(preDb, {
+    await createRun(preDb, {
       id: 'pre-boot-running',
       status: 'running',
       origin: 'upload',
       file_name: 'running.pdf',
-      file_path: pdfRunning,
+      content: await createMinimalPdf('running-pdf'),
       settings_snapshot: DEFAULT_SETTINGS,
       created_at: '2026-11-28T09:00:00.000Z',
     });
-    upsertStageRunning(preDb, 'pre-boot-running', 'intake', { step: 1 }, '2026-11-28T09:00:01.000Z');
-    completeStageLog(preDb, {
+    await upsertStageRunning(preDb, 'pre-boot-running', 'intake', { step: 1 }, '2026-11-28T09:00:01.000Z');
+    await completeStageLog(preDb, {
       runId: 'pre-boot-running',
       stage: 'intake',
       status: 'success',
@@ -219,8 +190,8 @@ describe('D3: server composition root and HTTP app separation', () => {
       endedAt: '2026-11-28T09:00:02.000Z',
       durationMs: 500,
     });
-    upsertStageRunning(preDb, 'pre-boot-running', 'normalisation', { step: 3 }, '2026-11-28T09:00:03.000Z');
-    updateRun(preDb, 'pre-boot-running', {
+    await upsertStageRunning(preDb, 'pre-boot-running', 'normalisation', { step: 3 }, '2026-11-28T09:00:03.000Z');
+    await updateRun(preDb, 'pre-boot-running', {
       po_id: 'PO-2026-1001',
       invoice_total_cents: 216_000,
       decision: 'Approve',
@@ -229,25 +200,25 @@ describe('D3: server composition root and HTTP app separation', () => {
       billed_lines: [{ po_line_number: 1, quantity: 10, amount_cents: 120_000 }],
     });
 
-    createRun(preDb, {
+    await createRun(preDb, {
       id: 'pre-boot-queued-newer',
       status: 'queued',
       origin: 'upload',
       file_name: 'queued-newer.pdf',
-      file_path: pdfNewer,
+      content: await createMinimalPdf('newer-pdf'),
       settings_snapshot: DEFAULT_SETTINGS,
       created_at: '2026-11-28T09:05:00.000Z',
     });
-    createRun(preDb, {
+    await createRun(preDb, {
       id: 'pre-boot-queued-older',
       status: 'queued',
       origin: 'upload',
       file_name: 'queued-older.pdf',
-      file_path: pdfOlder,
+      content: await createMinimalPdf('older-pdf'),
       settings_snapshot: DEFAULT_SETTINGS,
       created_at: '2026-11-28T09:04:00.000Z',
     });
-    preDb.close();
+    await preDb.end();
 
     let firstExtractionEntered: () => void = () => undefined;
     const firstEnteredPromise = new Promise<void>((resolve) => {
@@ -278,8 +249,7 @@ describe('D3: server composition root and HTTP app separation', () => {
 
     const started = await startServer({
       rawEnv: {
-        DATABASE_PATH: dbPath,
-        UPLOAD_DIR: uploadDir,
+        DATABASE_URL: dbUrl,
         DEMO_MODE: 'true',
         GEMINI_API_KEY: 'boot-test-key',
         NODE_ENV: 'test',
@@ -293,20 +263,20 @@ describe('D3: server composition root and HTTP app separation', () => {
     });
     closers.push(() => started.close());
 
-    // Boot recovery ran synchronously before listening: running run marked failed and cleared, orphan deleted
+    // Boot recovery ran synchronously before listening: running run marked failed and cleared
     expect(started.recovery).toEqual({
       failedRunningRunIds: ['pre-boot-running'],
       reenqueuedRunIds: ['pre-boot-queued-older', 'pre-boot-queued-newer'],
     });
-    expect(started.orphanedPartsRemoved).toBe(1);
+    expect((await started.db.query('SELECT id FROM uploaded_files')).rowCount).toBe(3);
 
-    const recoveredRunning = getRunById(started.db, 'pre-boot-running');
+    const recoveredRunning = await getRunById(started.db, 'pre-boot-running');
     expect(recoveredRunning?.status).toBe('failed');
     expect(recoveredRunning?.error_message).toBe(INTERRUPTED_RUN_ERROR);
     expect(recoveredRunning?.decision).toBeNull();
     expect(recoveredRunning?.billed_lines).toBeNull();
 
-    const recoveredLogs = listStageLogsByRunId(started.db, 'pre-boot-running');
+    const recoveredLogs = await listStageLogsByRunId(started.db, 'pre-boot-running');
     expect(recoveredLogs).toHaveLength(8);
     expect(recoveredLogs.find((l) => l.stage === 'intake')?.status).toBe('success');
     expect(recoveredLogs.find((l) => l.stage === 'normalisation')?.status).toBe('failed');
@@ -322,8 +292,8 @@ describe('D3: server composition root and HTTP app separation', () => {
 
     // Observable single-execution checks: each queued run processed once, FIFO order, exact PO ledger total
     expect(extractionOrder).toEqual(['NS-BOOT-1', 'NS-BOOT-2']);
-    const olderRun = getRunById(started.db, 'pre-boot-queued-older');
-    const newerRun = getRunById(started.db, 'pre-boot-queued-newer');
+    const olderRun = await getRunById(started.db, 'pre-boot-queued-older');
+    const newerRun = await getRunById(started.db, 'pre-boot-queued-newer');
     expect(olderRun?.status).toBe('completed');
     expect(newerRun?.status).toBe('completed');
     expect(olderRun?.decision).toBe('Approve');
@@ -331,11 +301,11 @@ describe('D3: server composition root and HTTP app separation', () => {
     expect(olderRun?.invoice_number_norm).toBe('NSBOOT1');
     expect(newerRun?.invoice_number_norm).toBe('NSBOOT2');
 
-    const stats = getRunStats(started.db);
+    const stats = await getRunStats(started.db);
     expect(stats.failed_runs).toBe(1);
     expect(stats.completed_runs).toBe(2);
 
-    const ledger = getPurchaseOrderBillingLedger(started.db, 'PO-2026-1001');
+    const ledger = await getPurchaseOrderBillingLedger(started.db, 'PO-2026-1001');
     expect(ledger.billed_total_cents).toBe(90_720);
     expect(ledger.billed_quantity_by_line).toEqual({ 1: 7 });
   });

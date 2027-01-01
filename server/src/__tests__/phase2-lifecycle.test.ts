@@ -1,5 +1,5 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { testDatabaseUrl } from './postgres.js';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import {
   ApiErrorSchema,
@@ -18,19 +18,12 @@ import { startServer, type StartedServer } from '../index.js';
 import type { GeminiTextClient } from '../services/gemini-client.js';
 
 const runningServers: StartedServer[] = [];
-const tempDirs: string[] = [];
 
 afterEach(async () => {
   while (runningServers.length > 0) {
     const srv = runningServers.pop();
     if (srv) {
       await srv.close();
-    }
-  }
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) {
-      rmSync(dir, { recursive: true, force: true });
     }
   }
 });
@@ -40,16 +33,13 @@ async function startTestServer(options: {
   geminiClient?: GeminiTextClient;
   asOf?: string;
 } = {}): Promise<StartedServer> {
-  const dir = mkdtempSync(path.join(tmpdir(), 'volt-phase2-'));
-  tempDirs.push(dir);
 
   const srv = await startServer({
     port: 0,
     host: '127.0.0.1',
     rawEnv: {
       NODE_ENV: 'test',
-      DATABASE_PATH: path.join(dir, 'test.db'),
-      UPLOAD_DIR: path.join(dir, 'uploads'),
+      DATABASE_URL: await testDatabaseUrl(),
       DEMO_MODE: 'true',
       ...options.rawEnv,
     },
@@ -244,15 +234,15 @@ describe('Phase 2 reference mutations, live settings, demo reset, and run re-eva
     expect(runVendorCreate.status).toBe(201);
     const runLinkedVendor = ((await runVendorCreate.json()) as { vendor: Vendor }).vendor;
 
-    createRun(srv.db, {
+    await createRun(srv.db, {
       id: 'run-vendor-fk-check',
       status: 'completed',
       origin: 'sample',
       file_name: 'scenario-1.pdf',
-      file_path: 'server/test-invoices/scenario-1.pdf',
+      content: Buffer.from('%PDF-1.4'),
       settings_snapshot: DEFAULT_SETTINGS,
     });
-    updateRun(srv.db, 'run-vendor-fk-check', { vendor_id: runLinkedVendor.id });
+    await updateRun(srv.db, 'run-vendor-fk-check', { vendor_id: runLinkedVendor.id });
 
     const runInUseRes = await fetch(`${srv.baseUrl}/api/vendors/${runLinkedVendor.id}`, {
       method: 'DELETE',

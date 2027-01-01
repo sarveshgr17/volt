@@ -1,55 +1,64 @@
-import { mkdirSync } from 'node:fs';
-import path from 'node:path';
-import Database from 'better-sqlite3';
+import pg, { type Pool, type PoolClient } from 'pg';
 
-export type SqliteDb = Database.Database;
+// Single private development workspace until M3 supplies the authenticated identity.
+export const OWNER_ID = '00000000-0000-4000-8000-000000000001';
+export type Database = Pool | PoolClient;
+export type DbPool = Pool;
 
-/**
- * Ensure the upload directory exists before startup verification or uploads.
- */
-export function ensureDirectoryExists(dirPath: string): void {
-  mkdirSync(dirPath, { recursive: true });
+export function safeInteger(value: string | bigint | number): number {
+  if (typeof value === 'string' && !/^-?\d+$/.test(value)) {
+    throw new RangeError('Expected a decimal integer');
+  }
+  if (typeof value === 'number' && !Number.isSafeInteger(value)) {
+    throw new RangeError('Expected a safe integer');
+  }
+  const integer = BigInt(value);
+  if (integer < BigInt(Number.MIN_SAFE_INTEGER) || integer > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new RangeError('Database integer exceeds the safe JSON range');
+  }
+  return Number(integer);
 }
 
-/**
- * Open SQLite with WAL mode and foreign keys enabled.
- */
-export function openDatabase(databasePath: string): SqliteDb {
-  if (databasePath !== ':memory:') {
-    ensureDirectoryExists(path.dirname(databasePath));
+export function openDatabase(databaseUrl: string): Pool {
+  const url = new URL(databaseUrl);
+  if (url.hostname.endsWith('.neon.tech') || url.searchParams.get('sslmode') === 'require') {
+    url.searchParams.set('sslmode', 'verify-full');
   }
-
-  const db = new Database(databasePath);
-  db.pragma('journal_mode = WAL');
-  db.pragma('foreign_keys = ON');
-  db.pragma('busy_timeout = 5000');
-  return db;
+  const types = new pg.TypeOverrides();
+  types.setTypeParser(pg.types.builtins.INT8, safeInteger);
+  types.setTypeParser(pg.types.builtins.DATE, (value) => value);
+  types.setTypeParser(pg.types.builtins.TIMESTAMPTZ, (value) => new Date(value).toISOString());
+  const pool = new pg.Pool({
+    connectionString: url.href,
+    types,
+    max: 5,
+    connectionTimeoutMillis: 10000,
+  });
+  pool.on('error', () => console.error('[volt] Idle PostgreSQL connection lost'));
+  return pool;
 }
 
-/**
- * Checkpoint WAL frames back into the primary SQLite database file (TRUNCATE) and close the connection.
- */
-export function checkpointAndCloseDatabase(db: SqliteDb): {
-  checkpointed: boolean;
-} {
-  if (!db.open) {
-    return { checkpointed: false };
-  }
-
-  let checkpointed = false;
+// Nested repository calls participate in the caller's transaction on the same client.
+export async function transaction<T>(
+  db: Database,
+  work: (client: PoolClient) => Promise<T>,
+): Promise<T> {
+  if ('release' in db) return work(db);
+  const client = await db.connect();
+  let discard = false;
   try {
-    const journalMode = db.pragma('journal_mode', { simple: true });
-    if (typeof journalMode === 'string' && journalMode.toLowerCase() === 'wal') {
-      db.pragma('wal_checkpoint(TRUNCATE)');
-      checkpointed = true;
+    await client.query('BEGIN');
+    const result = await work(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (error) {
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      discard = true;
     }
-  } catch {
-    checkpointed = false;
+    throw error;
   } finally {
-    if (db.open) {
-      db.close();
-    }
+    client.release(discard);
   }
-
-  return { checkpointed };
 }

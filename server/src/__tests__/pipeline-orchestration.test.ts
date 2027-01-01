@@ -1,5 +1,5 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { testDatabaseUrl } from './postgres.js';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { PDFDocument } from 'pdf-lib';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -8,7 +8,7 @@ import {
   type ExtractedInvoice,
 } from '@volt/shared';
 import { loadEnv, REPO_ROOT } from '../config/env.js';
-import { openDatabase, type SqliteDb } from '../db/connection.js';
+import { openDatabase, type DbPool } from '../db/connection.js';
 import { runMigrations } from '../db/migrations.js';
 import {
   getPurchaseOrderBillingLedger,
@@ -63,41 +63,56 @@ function makeAllMissingExtracted(): ExtractedInvoice {
 }
 
 describe('Pipeline orchestration, intake failures, concurrency, and recovery', () => {
-  const tempDirs: string[] = [];
-  const dbs: SqliteDb[] = [];
+  const dbs: DbPool[] = [];
 
-  function setupTestEnv() {
-    const tempDir = mkdtempSync(path.join(tmpdir(), 'volt-p4-pipe-'));
-    tempDirs.push(tempDir);
-    const uploadDir = path.join(tempDir, 'uploads');
+  async function setupTestEnv() {
     const env = loadEnv({
-      DATABASE_PATH: path.join(tempDir, 'app.db'),
-      UPLOAD_DIR: uploadDir,
+      DATABASE_URL: await testDatabaseUrl(),
       GEMINI_API_KEY: 'test-key',
       GEMINI_MODEL: 'gemini-test-primary',
       GEMINI_FALLBACK_MODEL: 'gemini-test-fallback',
       NODE_ENV: 'test',
     });
-    const db = openDatabase(env.databasePath);
+    const db = openDatabase(env.databaseUrl);
     dbs.push(db);
-    runMigrations(db);
-    seedReferenceData(db);
-    return { tempDir, uploadDir, env, db };
+    await runMigrations(db);
+    await seedReferenceData(db);
+    return { env, db };
   }
 
-  afterEach(() => {
+  afterEach(async () => {
     for (const db of dbs.splice(0)) {
-      db.close();
+      await db.end();
     }
-    for (const dir of tempDirs.splice(0)) {
-      rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('keeps stage times ordered when the wall clock steps backwards', async () => {
+    const { db, env } = await setupTestEnv();
+    const run = await createRun(db, {
+      id: 'clock-step',
+      origin: 'upload',
+      file_name: 'blank.pdf',
+      content: await createSyntheticPdf(1),
+      settings_snapshot: DEFAULT_SETTINGS,
+    });
+    let timestamp = Date.parse('2026-11-01T12:00:00Z');
+    await executePipelineRun(db, run.id, {
+      env,
+      now: () => new Date(timestamp--).toISOString(),
+      geminiClient: {
+        generateContent: () => Promise.resolve(JSON.stringify(makeAllMissingExtracted())),
+      },
+    });
+    expect((await getRunById(db, run.id))?.status).toBe('completed');
+    const logs = await listStageLogsByRunId(db, run.id);
+    expect(logs).toHaveLength(8);
+    for (const log of logs) {
+      expect(Date.parse(log.ended_at ?? '')).toBeGreaterThanOrEqual(Date.parse(log.started_at));
     }
   });
 
   it('fails Stage 1 (intake) cleanly and skips downstream stages on empty, bad-magic, corrupt, encrypted, and oversized/over-page PDFs without affecting PO budgets', async () => {
-    const { uploadDir, env, db } = setupTestEnv();
-    const { mkdirSync } = await import('node:fs');
-    mkdirSync(uploadDir, { recursive: true });
+    const { env, db } = await setupTestEnv();
 
     const overPagePdf = await createSyntheticPdf(DEFAULT_SETTINGS.max_pages + 1);
     const encryptedStub = Buffer.from(
@@ -114,26 +129,29 @@ describe('Pipeline orchestration, intake failures, concurrency, and recovery', (
     ];
 
     for (const item of failureCases) {
-      const targetPath = path.join(uploadDir, `${item.id}.pdf`);
-      writeFileSync(targetPath, item.bytes);
-
-      createRun(db, {
+      if (!item.bytes.length) {
+        await expect(createRun(db,{id:item.id,origin:'upload',file_name:item.fileName,content:item.bytes,
+          settings_snapshot:DEFAULT_SETTINGS})).rejects.toMatchObject({code:'23514'});
+        expect(await getRunById(db,item.id)).toBeNull();
+        continue;
+      }
+      await createRun(db, {
         id: item.id,
         origin: 'upload',
         file_name: item.fileName,
-        file_path: targetPath,
+        content: item.bytes,
         settings_snapshot: DEFAULT_SETTINGS,
       });
 
       await executePipelineRun(db, item.id, { env, asOf: FIXED_AS_OF });
 
-      const failedRun = getRunById(db, item.id);
+      const failedRun = await getRunById(db, item.id);
       expect(failedRun?.status).toBe('failed');
       expect(failedRun?.decision).toBeNull();
       expect(failedRun?.billed_lines).toBeNull();
       expect(failedRun?.error_message).toBeTruthy();
 
-      const logs = listStageLogsByRunId(db, item.id);
+      const logs = await listStageLogsByRunId(db, item.id);
       expect(logs).toHaveLength(8);
       expect(logs[0]?.stage).toBe('intake');
       expect(logs[0]?.status).toBe('failed');
@@ -143,25 +161,22 @@ describe('Pipeline orchestration, intake failures, concurrency, and recovery', (
     }
 
     // No PO balance was consumed by any failed run
-    const po1 = getPurchaseOrderWithBalanceById(db, 'PO-2026-1001');
+    const po1 = await getPurchaseOrderWithBalanceById(db, 'PO-2026-1001');
     expect(po1?.billed_cents).toBe(0);
   });
 
   it('completes a blank PDF with Request info, turns Gemini extraction failures into Failed runs, and uses explanation fallback without failing completed runs', async () => {
-    const { uploadDir, env, db } = setupTestEnv();
-    const { mkdirSync } = await import('node:fs');
-    mkdirSync(uploadDir, { recursive: true });
+    const { env, db } = await setupTestEnv();
 
     const valid1PagePdf = await createSyntheticPdf(1);
-    const blankPath = path.join(uploadDir, 'blank-ok.pdf');
-    writeFileSync(blankPath, valid1PagePdf);
+    const blankPath = valid1PagePdf;
 
     // 1. Valid blank PDF + Gemini extraction failure -> Run fails at extraction
-    createRun(db, {
+    await createRun(db, {
       id: 'run-ext-fail',
       origin: 'upload',
       file_name: 'ext-fail.pdf',
-      file_path: blankPath,
+      content: blankPath,
       settings_snapshot: DEFAULT_SETTINGS,
     });
     await executePipelineRun(db, 'run-ext-fail', {
@@ -171,22 +186,21 @@ describe('Pipeline orchestration, intake failures, concurrency, and recovery', (
         generateContent: () => Promise.reject(new Error('Fatal SDK error')),
       },
     });
-    const failedRun = getRunById(db, 'run-ext-fail');
+    const failedRun = await getRunById(db, 'run-ext-fail');
     expect(failedRun?.status).toBe('failed');
     expect(failedRun?.decision).toBeNull();
-    const failedLogs = listStageLogsByRunId(db, 'run-ext-fail');
+    const failedLogs = await listStageLogsByRunId(db, 'run-ext-fail');
     expect(failedLogs.find((l) => l.stage === 'intake')?.status).toBe('success');
     expect(failedLogs.find((l) => l.stage === 'extraction')?.status).toBe('failed');
     expect(failedLogs.find((l) => l.stage === 'decision')?.status).toBe('skipped');
 
     // 2. Valid blank PDF where extraction succeeds with empty fields -> completed Request info run (even when explanation fails over to fallback)
-    const blankOk2Path = path.join(uploadDir, 'blank-ok-2.pdf');
-    writeFileSync(blankOk2Path, Buffer.concat([valid1PagePdf, Buffer.from('\n% blank-2')]));
-    createRun(db, {
+    const blankOk2Path = Buffer.concat([valid1PagePdf, Buffer.from('\n% blank-2')]);
+    await createRun(db, {
       id: 'run-blank-request-info',
       origin: 'upload',
       file_name: 'blank-2.pdf',
-      file_path: blankOk2Path,
+      content: blankOk2Path,
       settings_snapshot: DEFAULT_SETTINGS,
     });
     const blankMockClient: GeminiTextClient = {
@@ -203,7 +217,7 @@ describe('Pipeline orchestration, intake failures, concurrency, and recovery', (
       geminiClient: blankMockClient,
     });
 
-    const completedBlank = getRunDetailById(db, 'run-blank-request-info');
+    const completedBlank = await getRunDetailById(db, 'run-blank-request-info');
     expect(completedBlank?.run.status).toBe('completed');
     expect(completedBlank?.run.decision).toBe('Request info');
     expect(completedBlank?.run.explanation).toContain('Request info');
@@ -215,7 +229,7 @@ describe('Pipeline orchestration, intake failures, concurrency, and recovery', (
   });
 
   it('serializes concurrent submissions (4a, 4b, 4c) in FIFO order with concurrency strictly equal to 1', async () => {
-    const { env, db } = setupTestEnv();
+    const { env, db } = await setupTestEnv();
     const groundTruthRaw = readFileSync(
       path.join(REPO_ROOT, 'server', 'test-invoices', 'ground_truth.json'),
       'utf8',
@@ -264,11 +278,11 @@ describe('Pipeline orchestration, intake failures, concurrency, and recovery', (
 
     for (const id of ['4a', '4b', '4c']) {
       const entry = scenarioById.get(id)!;
-      createRun(db, {
+      await createRun(db, {
         id: `conc-${id}`,
         origin: 'sample',
         file_name: entry.file_name,
-        file_path: `server/test-invoices/${entry.file_name}`,
+        content: readFileSync(path.join(REPO_ROOT,'server','test-invoices',entry.file_name)),
         settings_snapshot: DEFAULT_SETTINGS,
       });
       expect(queue.enqueue(`conc-${id}`)).toBe(true);
@@ -281,40 +295,35 @@ describe('Pipeline orchestration, intake failures, concurrency, and recovery', (
 
     expect(maxObservedConcurrency).toBe(1);
     expect(executionOrder).toEqual(['conc-4a', 'conc-4b', 'conc-4c']);
-    expect(getRunById(db, 'conc-4a')?.decision).toBe('Approve');
-    expect(getRunById(db, 'conc-4b')?.decision).toBe('Approve');
-    expect(getRunById(db, 'conc-4c')?.decision).toBe('Flag for review');
+    expect((await getRunById(db, 'conc-4a'))?.decision).toBe('Approve');
+    expect((await getRunById(db, 'conc-4b'))?.decision).toBe('Approve');
+    expect((await getRunById(db, 'conc-4c'))?.decision).toBe('Flag for review');
 
-    const po1004 = getPurchaseOrderWithBalanceById(db, 'PO-2026-1004');
+    const po1004 = await getPurchaseOrderWithBalanceById(db, 'PO-2026-1004');
     expect(po1004?.billed_cents).toBe(750_000);
     expect(po1004?.remaining_balance_cents).toBe(250_000);
   });
 
   it('recovers interrupted running runs as failed (preserving existing stage logs) and re-enqueues queued runs on startup without duplicates', async () => {
-    const { uploadDir, env, db } = setupTestEnv();
-    const { mkdirSync } = await import('node:fs');
-    mkdirSync(uploadDir, { recursive: true });
+    const { env, db } = await setupTestEnv();
 
     const pdfBytes = await createSyntheticPdf(1);
-    const pdfA = path.join(uploadDir, 'run-a.pdf');
-    const pdfB = path.join(uploadDir, 'run-b.pdf');
-    const pdfC = path.join(uploadDir, 'run-c.pdf');
-    writeFileSync(pdfA, pdfBytes);
-    writeFileSync(pdfB, Buffer.concat([pdfBytes, Buffer.from('% b')]));
-    writeFileSync(pdfC, Buffer.concat([pdfBytes, Buffer.from('% c')]));
+    const pdfA = pdfBytes;
+    const pdfB = Buffer.concat([pdfBytes, Buffer.from('% b')]);
+    const pdfC = Buffer.concat([pdfBytes, Buffer.from('% c')]);
 
     // Interrupted 'running' run A: intake succeeded, normalisation was mid-flight
-    createRun(db, {
+    await createRun(db, {
       id: 'run-interrupted',
       status: 'running',
       origin: 'upload',
       file_name: 'run-a.pdf',
-      file_path: pdfA,
+      content: pdfA,
       settings_snapshot: DEFAULT_SETTINGS,
       created_at: '2026-11-28T09:00:00.000Z',
     });
-    upsertStageRunning(db, 'run-interrupted', 'intake', { step: 1 }, '2026-11-28T09:00:01.000Z');
-    completeStageLog(db, {
+    await upsertStageRunning(db, 'run-interrupted', 'intake', { step: 1 }, '2026-11-28T09:00:01.000Z');
+    await completeStageLog(db, {
       runId: 'run-interrupted',
       stage: 'intake',
       status: 'success',
@@ -323,7 +332,7 @@ describe('Pipeline orchestration, intake failures, concurrency, and recovery', (
       endedAt: '2026-11-28T09:00:02.000Z',
       durationMs: 1000,
     });
-    upsertStageRunning(
+    await upsertStageRunning(
       db,
       'run-interrupted',
       'normalisation',
@@ -332,36 +341,36 @@ describe('Pipeline orchestration, intake failures, concurrency, and recovery', (
     );
 
     // Two queued runs B & C persisted out-of-order relative to insertion
-    createRun(db, {
+    await createRun(db, {
       id: 'run-queued-newer',
       status: 'queued',
       origin: 'upload',
       file_name: 'run-c.pdf',
-      file_path: pdfC,
+      content: pdfC,
       settings_snapshot: DEFAULT_SETTINGS,
       created_at: '2026-11-28T09:05:00.000Z',
     });
-    createRun(db, {
+    await createRun(db, {
       id: 'run-queued-older',
       status: 'queued',
       origin: 'upload',
       file_name: 'run-b.pdf',
-      file_path: pdfB,
+      content: pdfB,
       settings_snapshot: DEFAULT_SETTINGS,
       created_at: '2026-11-28T09:04:00.000Z',
     });
 
     // Completed run remains untouched
-    createRun(db, {
+    await createRun(db, {
       id: 'run-already-done',
       status: 'queued',
       origin: 'upload',
       file_name: 'done.pdf',
-      file_path: pdfA,
+      content: pdfA,
       settings_snapshot: DEFAULT_SETTINGS,
       created_at: '2026-11-28T08:00:00.000Z',
     });
-    updateRun(db, 'run-already-done', {
+    await updateRun(db, 'run-already-done', {
       status: 'completed',
       decision: 'Approve',
       risk_score: 0,
@@ -385,20 +394,20 @@ describe('Pipeline orchestration, intake failures, concurrency, and recovery', (
       });
     });
 
-    const summary = recoverInterruptedRuns(db, queue);
+    const summary = await recoverInterruptedRuns(db, queue);
     expect(summary.failedRunningRunIds).toEqual(['run-interrupted']);
     expect(summary.reenqueuedRunIds).toEqual(['run-queued-older', 'run-queued-newer']);
 
     // Calling recovery again before queue finishes must not duplicate queued entries
-    const secondPass = recoverInterruptedRuns(db, queue);
+    const secondPass = await recoverInterruptedRuns(db, queue);
     expect(secondPass.failedRunningRunIds).toEqual([]);
     expect(secondPass.reenqueuedRunIds).toEqual([]);
 
-    const interrupted = getRunById(db, 'run-interrupted');
+    const interrupted = await getRunById(db, 'run-interrupted');
     expect(interrupted?.status).toBe('failed');
     expect(interrupted?.error_message).toBe(INTERRUPTED_RUN_ERROR);
 
-    const interruptedLogs = listStageLogsByRunId(db, 'run-interrupted');
+    const interruptedLogs = await listStageLogsByRunId(db, 'run-interrupted');
     expect(interruptedLogs.find((l) => l.stage === 'intake')?.status).toBe('success');
     expect(interruptedLogs.find((l) => l.stage === 'intake')?.output).toEqual({ page_count: 1 });
     expect(interruptedLogs.find((l) => l.stage === 'normalisation')?.status).toBe('failed');
@@ -407,19 +416,19 @@ describe('Pipeline orchestration, intake failures, concurrency, and recovery', (
 
     await queue.waitForIdle();
     expect(executedOrder).toEqual(['run-queued-older', 'run-queued-newer']);
-    expect(getRunById(db, 'run-queued-older')?.status).toBe('completed');
-    expect(getRunById(db, 'run-queued-newer')?.status).toBe('completed');
-    expect(getRunById(db, 'run-already-done')?.decision).toBe('Approve');
+    expect((await getRunById(db, 'run-queued-older'))?.status).toBe('completed');
+    expect((await getRunById(db, 'run-queued-newer'))?.status).toBe('completed');
+    expect((await getRunById(db, 'run-already-done'))?.decision).toBe('Approve');
   });
 
-  it('clears partial decision fields on recovered failed runs while preserving completed stage logs, PO budget, and stats counts', () => {
-    const { db } = setupTestEnv();
-    const run = createRun(db, {
+  it('clears partial decision fields on recovered failed runs while preserving completed stage logs, PO budget, and stats counts', async () => {
+    const { db } = await setupTestEnv();
+    const run = await createRun(db, {
       id: 'run-interrupted-midway',
       status: 'running',
       origin: 'upload',
       file_name: 'interrupted.pdf',
-      file_path: 'uploads/interrupted.pdf',
+      content: Buffer.from('%PDF-1.4'),
       settings_snapshot: DEFAULT_SETTINGS,
       created_at: '2026-11-28T10:00:00.000Z',
     });
@@ -454,8 +463,8 @@ describe('Pipeline orchestration, intake failures, concurrency, and recovery', (
       consistency_evidence: [],
     };
 
-    upsertStageRunning(db, run.id, 'extraction', { file: 'interrupted.pdf' }, '2026-11-28T10:00:01.000Z');
-    completeStageLog(db, {
+    await upsertStageRunning(db, run.id, 'extraction', { file: 'interrupted.pdf' }, '2026-11-28T10:00:01.000Z');
+    await completeStageLog(db, {
       runId: run.id,
       stage: 'extraction',
       status: 'success',
@@ -464,10 +473,10 @@ describe('Pipeline orchestration, intake failures, concurrency, and recovery', (
       endedAt: '2026-11-28T10:00:02.000Z',
       durationMs: 1000,
     });
-    upsertStageRunning(db, run.id, 'explanation', { decision: 'Approve' }, '2026-11-28T10:00:03.000Z');
+    await upsertStageRunning(db, run.id, 'explanation', { decision: 'Approve' }, '2026-11-28T10:00:03.000Z');
 
     // Simulate partial decision/billed_lines written before Stage 7/8 interruption
-    updateRun(db, run.id, {
+    await updateRun(db, run.id, {
       po_id: 'PO-2026-1001',
       invoice_total_cents: 216_000,
       decision: 'Approve',
@@ -477,10 +486,10 @@ describe('Pipeline orchestration, intake failures, concurrency, and recovery', (
     });
 
     const queue = new PipelineQueue(() => Promise.resolve());
-    const recovery = recoverInterruptedRuns(db, queue, () => '2026-11-28T10:01:00.000Z');
+    const recovery = await recoverInterruptedRuns(db, queue, () => '2026-11-28T10:01:00.000Z');
     expect(recovery.failedRunningRunIds).toEqual([run.id]);
 
-    const updated = getRunById(db, run.id);
+    const updated = await getRunById(db, run.id);
     expect(updated?.status).toBe('failed');
     expect(updated?.error_message).toBe(INTERRUPTED_RUN_ERROR);
     expect(updated?.decision).toBeNull();
@@ -489,25 +498,23 @@ describe('Pipeline orchestration, intake failures, concurrency, and recovery', (
     expect(updated?.billed_lines).toBeNull();
 
     // Extracted stage log remains preserved
-    const logs = listStageLogsByRunId(db, run.id);
+    const logs = await listStageLogsByRunId(db, run.id);
     expect(logs.find((l) => l.stage === 'extraction')?.status).toBe('success');
     expect(logs.find((l) => l.stage === 'explanation')?.status).toBe('failed');
 
     // Failed run does not consume PO budget
-    const ledger = getPurchaseOrderBillingLedger(db, 'PO-2026-1001');
+    const ledger = await getPurchaseOrderBillingLedger(db, 'PO-2026-1001');
     expect(ledger.billed_total_cents).toBe(0);
     expect(ledger.billed_quantity_by_line).toEqual({});
 
     // Completed stats only count completed runs
-    const stats = getRunStats(db);
+    const stats = await getRunStats(db);
     expect(stats.failed_runs).toBe(1);
     expect(stats.completed_runs).toBe(0);
     expect(stats.by_decision.Approve).toBe(0);
 
     // Even if a broken row manually had status='failed' with a stale decision, stats exclude it
-    db.prepare(
-      `UPDATE runs SET decision = 'Reject' WHERE id = ?`,
-    ).run(run.id);
-    expect(getRunStats(db).by_decision.Reject).toBe(0);
+    await updateRun(db,run.id,{decision:'Reject'});
+    expect((await getRunStats(db)).by_decision.Reject).toBe(0);
   });
 });

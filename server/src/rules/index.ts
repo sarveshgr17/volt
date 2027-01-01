@@ -7,7 +7,7 @@ import {
   type SettingsMap,
   type Vendor,
 } from '@volt/shared';
-import type { SqliteDb } from '../db/connection.js';
+import type { Database } from '../db/connection.js';
 import {
   getPurchaseOrderBillingLedger,
   listPurchaseOrders,
@@ -19,7 +19,7 @@ import { listVendors } from '../db/vendors.repo.js';
 import { decideOutcome } from './decision.js';
 import { evaluateAllRules } from './evaluate-rules.js';
 import { normaliseInvoice } from './normalisation.js';
-import { matchPurchaseOrder } from './po-match.js';
+import { lookupPo, matchPurchaseOrder } from './po-match.js';
 import { matchVendor } from './vendor-match.js';
 
 export interface DeterministicDependencies {
@@ -90,28 +90,31 @@ export function evaluateInvoiceDeterministic(
 }
 
 /**
- * Evaluate an extracted invoice deterministically against the SQLite repositories.
+ * Evaluate an extracted invoice deterministically against the PostgreSQL repositories.
  * Uses excludeRunId (currentRunId) when reading PO ledger and duplicate candidates so
  * an already-persisted current run is never double-counted.
  */
-export function evaluateInvoiceFromDb(
-  db: SqliteDb,
+export async function evaluateInvoiceFromDb(
+  db: Database,
   extracted: ExtractedInvoice,
   options: DbEvaluationOptions = {},
-): DeterministicEvaluation {
-  const vendors = listVendors(db);
-  const purchaseOrders = listPurchaseOrders(db);
-  const settings = options.settings ?? getAllSettings(db);
+): Promise<DeterministicEvaluation> {
+  const vendors = await listVendors(db);
+  const purchaseOrders = await listPurchaseOrders(db);
+  const settings = options.settings ?? (await getAllSettings(db));
   const excludeId = options.currentRunId ?? '';
+
+  const reference = normaliseInvoice(extracted).po_reference_norm;
+  const po = reference ? lookupPo(reference, purchaseOrders) : null;
+  const ledger = po ? await getPurchaseOrderBillingLedger(db, po.id, options.currentRunId) : null;
 
   return evaluateInvoiceDeterministic(extracted, {
     vendors,
     purchaseOrders,
     settings,
     asOf: options.asOf,
-    duplicateCandidates: findDuplicateCandidates(db, excludeId),
-    getPoLedger: (poId) =>
-      getPurchaseOrderBillingLedger(db, poId, options.currentRunId),
+    duplicateCandidates: await findDuplicateCandidates(db, excludeId),
+    getPoLedger: ledger ? () => ledger : undefined,
   });
 }
 

@@ -1,18 +1,17 @@
 import { Router } from 'express';
 import { HealthResponseSchema } from '@volt/shared';
 import type { AppEnv } from '../config/env.js';
-import type { SqliteDb } from '../db/connection.js';
+import type { Database } from '../db/connection.js';
 import { checkDatabaseReadHealth } from '../db/health.js';
 
-export function createHealthRouter(db: SqliteDb, env: AppEnv): Router {
+export function createHealthRouter(db: Database, env: AppEnv): Router {
   const router = Router();
 
-  router.get('/health', (_req, res) => {
-    const status = checkDatabaseReadHealth(db);
+  router.get('/health', async (_req, res) => {
+    const status = await checkDatabaseReadHealth(db);
     const payload = HealthResponseSchema.parse({
       ok: status.ok,
       db: status.ok ? 'ok' : 'error',
-      wal: status.wal,
       models: {
         primary: env.geminiModel,
         fallback: env.geminiFallbackModel,

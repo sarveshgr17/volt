@@ -18,8 +18,7 @@ if (existsSync(rootEnvPath)) {
 const EnvSchema = z.object({
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
   PORT: z.coerce.number().int().min(1).max(65535).default(3001),
-  DATABASE_PATH: z.string().min(1).default('./server/data/app.db'),
-  UPLOAD_DIR: z.string().min(1).default('./server/data/uploads'),
+  DATABASE_URL: z.url({ protocol: /^postgres(ql)?$/ }),
   GEMINI_MODEL: z.string().min(1).default('gemini-3.5-flash-lite'),
   GEMINI_FALLBACK_MODEL: z.string().min(1).default('gemini-3.1-flash-lite'),
   GEMINI_API_KEY: z.string().optional(),
@@ -70,8 +69,7 @@ const EnvSchema = z.object({
 export interface AppEnv {
   nodeEnv: 'development' | 'production' | 'test';
   port: number;
-  databasePath: string;
-  uploadDir: string;
+  databaseUrl: string;
   geminiModel: string;
   geminiFallbackModel: string;
   geminiApiKey: string | undefined;
@@ -84,13 +82,6 @@ export interface AppEnv {
   trustProxy: boolean | number | string;
 }
 
-function resolveFromRepoRoot(target: string): string {
-  if (target === ':memory:' || path.isAbsolute(target)) {
-    return target;
-  }
-  return path.resolve(REPO_ROOT, target);
-}
-
 /**
  * Parse and normalize environment variables into typed runtime configuration.
  */
@@ -99,8 +90,7 @@ export function loadEnv(rawEnv: NodeJS.ProcessEnv = process.env): AppEnv {
   return {
     nodeEnv: parsed.NODE_ENV,
     port: parsed.PORT,
-    databasePath: resolveFromRepoRoot(parsed.DATABASE_PATH),
-    uploadDir: resolveFromRepoRoot(parsed.UPLOAD_DIR),
+    databaseUrl: parsed.DATABASE_URL,
     geminiModel: parsed.GEMINI_MODEL,
     geminiFallbackModel: parsed.GEMINI_FALLBACK_MODEL,
     geminiApiKey: parsed.GEMINI_API_KEY,

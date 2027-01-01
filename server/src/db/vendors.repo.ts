@@ -1,5 +1,5 @@
 import { VendorSchema, type Vendor } from '@volt/shared';
-import type { SqliteDb } from './connection.js';
+import { OWNER_ID, transaction, type Database } from './connection.js';
 
 export class VendorDuplicateIdError extends Error {
   constructor(id: string) {
@@ -8,66 +8,41 @@ export class VendorDuplicateIdError extends Error {
   }
 }
 
-interface VendorRow {
-  id: string;
-  name: string;
-  normalized_name: string;
-  aliases: string;
-  tax_id: string | null;
-  status: string;
-  created_at: string;
+export async function listVendors(db: Database): Promise<Vendor[]> {
+  const { rows } = await db.query('SELECT * FROM vendors WHERE owner_id=$1 ORDER BY id', [
+    OWNER_ID,
+  ]);
+  return VendorSchema.array().parse(rows);
 }
 
-function mapVendorRow(row: VendorRow): Vendor {
-  const aliasesParsed: unknown = JSON.parse(row.aliases);
-  return VendorSchema.parse({
-    ...row,
-    aliases: aliasesParsed,
-  });
+export async function getVendorById(db: Database, id: string): Promise<Vendor | null> {
+  const { rows } = await db.query('SELECT * FROM vendors WHERE owner_id=$1 AND id=$2', [
+    OWNER_ID,
+    id,
+  ]);
+  return rows[0] ? VendorSchema.parse(rows[0]) : null;
 }
 
-/**
- * List all vendors ordered by ID.
- */
-export function listVendors(db: SqliteDb): Vendor[] {
-  const rows = db
-    .prepare('SELECT id, name, normalized_name, aliases, tax_id, status, created_at FROM vendors ORDER BY id ASC')
-    .all() as VendorRow[];
-  return rows.map(mapVendorRow);
+export async function insertVendorIfAbsent(db: Database, vendor: Vendor): Promise<boolean> {
+  const v = VendorSchema.parse(vendor);
+  const result = await db.query(
+    `INSERT INTO vendors(owner_id,id,name,normalized_name,aliases,tax_id,status,created_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(owner_id,id) DO NOTHING`,
+    [
+      OWNER_ID,
+      v.id,
+      v.name,
+      v.normalized_name,
+      JSON.stringify(v.aliases),
+      v.tax_id,
+      v.status,
+      v.created_at,
+    ],
+  );
+  return result.rowCount === 1;
 }
 
-export function getVendorById(db: SqliteDb, id: string): Vendor | null {
-  const row = db
-    .prepare('SELECT id, name, normalized_name, aliases, tax_id, status, created_at FROM vendors WHERE id = ?')
-    .get(id) as VendorRow | undefined;
-  return row ? mapVendorRow(row) : null;
-}
-
-export function insertVendorIfAbsent(db: SqliteDb, vendor: Vendor): boolean {
-  const validated = VendorSchema.parse(vendor);
-  const info = db
-    .prepare(
-      `INSERT OR IGNORE INTO vendors (id, name, normalized_name, aliases, tax_id, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      validated.id,
-      validated.name,
-      validated.normalized_name,
-      JSON.stringify(validated.aliases),
-      validated.tax_id,
-      validated.status,
-      validated.created_at,
-    );
-  return info.changes > 0;
-}
-
-/**
- * Compute the next sequential VND### ID above the highest existing numeric suffix in vendors.
- * Parses both current `VND###` and legacy `VND-###` IDs seamlessly.
- */
-export function computeNextVendorId(db: SqliteDb): string {
-  const rows = db.prepare('SELECT id FROM vendors').all() as Array<{ id: string }>;
+function computeNextVendorId(rows: Vendor[]): string {
   let maxNumeric = 0;
   for (const row of rows) {
     const match = /^VND-?(\d+)$/i.exec(row.id.trim());
@@ -81,82 +56,58 @@ export function computeNextVendorId(db: SqliteDb): string {
   return `VND${String(next).padStart(3, '0')}`;
 }
 
-/**
- * Insert a new vendor inside an IMMEDIATE SQLite transaction using a caller-supplied
- * post-lock validation/build callback so conflict checks and ID allocation are atomic.
- */
-export function createVendorTransactionally(
-  db: SqliteDb,
-  prepareVendor: (nextId: string, existingVendors: Vendor[]) => Vendor,
-): Vendor {
-  const tx = db.transaction((): Vendor => {
-    const existingVendors = listVendors(db);
-    const nextId = computeNextVendorId(db);
-    const vendor = VendorSchema.parse(prepareVendor(nextId, existingVendors));
-
-    const existingSameId = getVendorById(db, vendor.id);
-    if (existingSameId) {
-      throw new VendorDuplicateIdError(vendor.id);
-    }
-
-    db.prepare(
-      `INSERT INTO vendors (id, name, normalized_name, aliases, tax_id, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      vendor.id,
-      vendor.name,
-      vendor.normalized_name,
-      JSON.stringify(vendor.aliases),
-      vendor.tax_id,
-      vendor.status,
-      vendor.created_at,
-    );
-
-    return vendor;
-  });
-
-  return tx.immediate();
+// Preserve sequential ID allocation and alias checks across concurrent registrations.
+async function vendorsForValidation(client: Database) {
+  await client.query("SELECT pg_advisory_xact_lock(hashtextextended('vendors:' || $1::text, 0))", [
+    OWNER_ID,
+  ]);
+  return listVendors(client);
 }
 
-/**
- * Update an existing vendor inside an IMMEDIATE SQLite transaction.
- * Returns null if no vendor with the given ID exists.
- */
-export function updateVendorTransactionally(
-  db: SqliteDb,
+export async function createVendorTransactionally(
+  db: Database,
+  prepareVendor: (nextId: string, existingVendors: Vendor[], client: Database) => Promise<Vendor>,
+): Promise<Vendor> {
+  return transaction(db, async (client) => {
+    const vendors = await vendorsForValidation(client);
+    const vendor = VendorSchema.parse(
+      await prepareVendor(computeNextVendorId(vendors), vendors, client),
+    );
+    if (!(await insertVendorIfAbsent(client, vendor))) throw new VendorDuplicateIdError(vendor.id);
+    return vendor;
+  });
+}
+
+export async function updateVendorTransactionally(
+  db: Database,
   vendorId: string,
   prepareUpdate: (existing: Vendor, otherVendors: Vendor[]) => Vendor,
-): Vendor | null {
-  const tx = db.transaction((): Vendor | null => {
-    const existing = getVendorById(db, vendorId);
-    if (!existing) {
-      return null;
-    }
-
-    const otherVendors = listVendors(db).filter((vendor) => vendor.id !== vendorId);
-    const updated = VendorSchema.parse(prepareUpdate(existing, otherVendors));
-
-    db.prepare(
-      `UPDATE vendors
-       SET name = ?,
-           normalized_name = ?,
-           aliases = ?,
-           tax_id = ?,
-           status = ?
-       WHERE id = ?`,
-    ).run(
-      updated.name,
-      updated.normalized_name,
-      JSON.stringify(updated.aliases),
-      updated.tax_id,
-      updated.status,
-      vendorId,
+): Promise<Vendor | null> {
+  return transaction(db, async (client) => {
+    const vendors = await vendorsForValidation(client);
+    const existing = vendors.find((v) => v.id === vendorId);
+    if (!existing) return null;
+    const v = VendorSchema.parse(
+      prepareUpdate(
+        existing,
+        vendors.filter((v) => v.id !== vendorId),
+      ),
     );
-
-    return updated;
+    const { rows } = await client.query(
+      `UPDATE vendors SET name=$3, normalized_name=$4, aliases=$5, tax_id=$6, status=$7
+       WHERE owner_id=$1 AND id=$2 RETURNING *`,
+      [
+        OWNER_ID,
+        vendorId,
+        v.name,
+        v.normalized_name,
+        JSON.stringify(v.aliases),
+        v.tax_id,
+        v.status,
+      ],
+    );
+    return rows[0] ? VendorSchema.parse(rows[0]) : null;
   });
-
-  return tx.immediate();
 }
 
 export type DeleteVendorResult =
@@ -170,43 +121,22 @@ export type DeleteVendorResult =
       runCount: number;
     };
 
-/**
- * Delete a vendor inside an IMMEDIATE SQLite transaction only when no purchase orders or runs
- * reference it, preserving historical foreign-key integrity.
- */
-export function deleteVendorById(
-  db: SqliteDb,
+export async function deleteVendorById(
+  db: Database,
   vendorId: string,
-): DeleteVendorResult {
-  const tx = db.transaction((): DeleteVendorResult => {
-    const existing = getVendorById(db, vendorId);
-    if (!existing) {
-      return { deleted: false, reason: 'not_found' };
-    }
-
-    const poCountRow = db
-      .prepare('SELECT COUNT(*) AS count FROM purchase_orders WHERE vendor_id = ?')
-      .get(vendorId) as { count: number };
-    const runCountRow = db
-      .prepare('SELECT COUNT(*) AS count FROM runs WHERE vendor_id = ?')
-      .get(vendorId) as { count: number };
-
-    const purchaseOrderCount = Number(poCountRow.count ?? 0);
-    const runCount = Number(runCountRow.count ?? 0);
-    if (purchaseOrderCount > 0 || runCount > 0) {
-      return {
-        deleted: false,
-        reason: 'in_use',
-        vendor: existing,
-        purchaseOrderCount,
-        runCount,
-      };
-    }
-
-    db.prepare('DELETE FROM vendors WHERE id = ?').run(vendorId);
-    return { deleted: true, id: existing.id, vendor: existing };
+): Promise<DeleteVendorResult> {
+  return transaction(db, async (client) => {
+    const vendor = await getVendorById(client, vendorId);
+    if (!vendor) return { deleted: false, reason: 'not_found' };
+    const { rows } = await client.query<{ pos: number; runs: number }>(
+      `SELECT (SELECT count(*) FROM purchase_orders WHERE owner_id=$1 AND vendor_id=$2) AS pos,
+              (SELECT count(*) FROM runs WHERE owner_id=$1 AND vendor_id=$2) AS runs`,
+      [OWNER_ID, vendorId],
+    );
+    const { pos, runs } = rows[0];
+    if (pos || runs)
+      return { deleted: false, reason: 'in_use', vendor, purchaseOrderCount: pos, runCount: runs };
+    await client.query('DELETE FROM vendors WHERE owner_id=$1 AND id=$2', [OWNER_ID, vendorId]);
+    return { deleted: true, id: vendorId, vendor };
   });
-
-  return tx.immediate();
 }
-

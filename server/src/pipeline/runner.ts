@@ -1,6 +1,6 @@
 import { SseRunEventSchema, type StageName } from '@volt/shared';
 import type { AppEnv } from '../config/env.js';
-import type { SqliteDb } from '../db/connection.js';
+import { transaction, type Database } from '../db/connection.js';
 import { getRunById, updateRun } from '../db/runs.repo.js';
 import {
   completeStageLog,
@@ -14,7 +14,6 @@ import {
   type GeminiRetryDelayOptions,
   type GeminiTextClient,
 } from '../services/gemini-client.js';
-import type { AllowedPdfRoots } from '../services/intake-files.js';
 import {
   getStageCompletedEventId,
   getStageIndex,
@@ -33,13 +32,9 @@ import { runRulesStage } from './stages/rules.js';
 import { runVendorCheckStage } from './stages/vendor-check.js';
 
 export interface PipelineRunnerDeps {
-  env: Pick<
-    AppEnv,
-    'uploadDir' | 'geminiApiKey' | 'geminiModel' | 'geminiFallbackModel'
-  >;
+  env: Pick<AppEnv, 'geminiApiKey' | 'geminiModel' | 'geminiFallbackModel'>;
   eventBus?: PipelineEventBus;
   ledgerMutex?: AsyncMutex;
-  testInvoicesDir?: string;
   geminiClient?: GeminiTextClient;
   bypassExtractionCache?: boolean;
   geminiTimeoutMs?: number;
@@ -51,39 +46,40 @@ export interface PipelineRunnerDeps {
 const DEFAULT_LEDGER_MUTEX = new AsyncMutex();
 
 function safeErrorMessage(err: unknown): string {
+  if (err instanceof Error && 'severity' in err && 'code' in err) {
+    return 'Database operation failed';
+  }
   const raw = err instanceof Error ? err.message : 'Unexpected pipeline failure';
   return redactSecrets(raw).slice(0, 1000);
 }
 
 /**
  * Execute all 8 sequential VOLT pipeline stages for one queued run ID.
- * Persists stage_logs and runs state in SQLite before publishing SSE events.
+ * Persists stage_logs and runs state in PostgreSQL before publishing SSE events.
  */
 export async function executePipelineRun(
-  db: SqliteDb,
+  db: Database,
   runId: string,
   deps: PipelineRunnerDeps,
 ): Promise<void> {
-  const run = getRunById(db, runId);
+  const run = await getRunById(db, runId);
   if (!run || run.status !== 'queued') {
     return;
   }
 
-  const nowFn = deps.now ?? (() => new Date().toISOString());
+  // Wall-clock corrections must never make a stage end before it began.
+  let lastTimestamp = -Infinity;
+  const nowFn = () => {
+    const wallTime = deps.now ? Date.parse(deps.now()) : Date.now();
+    lastTimestamp = Math.max(lastTimestamp, wallTime);
+    return new Date(lastTimestamp).toISOString();
+  };
   const asOf = deps.asOf ?? new Date().toISOString().slice(0, 10);
   const eventBus = deps.eventBus;
   const ledgerMutex = deps.ledgerMutex ?? DEFAULT_LEDGER_MUTEX;
-  const pdfRoots: AllowedPdfRoots = {
-    uploadDir: deps.env.uploadDir,
-    testInvoicesDir: deps.testInvoicesDir,
-  };
+  await updateRun(db, run.id, { status: 'running' });
 
-  updateRun(db, run.id, { status: 'running' });
-
-  type SseEventPayload = Omit<
-    Parameters<typeof SseRunEventSchema.parse>[0],
-    'run_id'
-  >;
+  type SseEventPayload = Omit<Parameters<typeof SseRunEventSchema.parse>[0], 'run_id'>;
 
   const publish = (payload: SseEventPayload): void => {
     if (!eventBus) return;
@@ -96,7 +92,7 @@ export async function executePipelineRun(
   };
 
   let activeStage: StageName | null = null;
-  let activeStageStartedMs = Date.now();
+  let activeStageStartedMs = performance.now();
 
   const runStage = async <T>(
     stage: StageName,
@@ -105,9 +101,9 @@ export async function executePipelineRun(
   ): Promise<T> => {
     const startedAt = nowFn();
     activeStage = stage;
-    activeStageStartedMs = Date.now();
+    activeStageStartedMs = performance.now();
 
-    upsertStageRunning(db, run.id, stage, inputSnapshot, startedAt);
+    await upsertStageRunning(db, run.id, stage, inputSnapshot, startedAt);
     publish({
       event_id: getStageStartedEventId(stage),
       type: 'stage_started',
@@ -118,9 +114,9 @@ export async function executePipelineRun(
 
     const { result, outputSnapshot } = await fn();
     const endedAt = nowFn();
-    const durationMs = Math.max(0, Date.now() - activeStageStartedMs);
+    const durationMs = Math.max(0, Math.round(performance.now() - activeStageStartedMs));
 
-    completeStageLog(db, {
+    await completeStageLog(db, {
       runId: run.id,
       stage,
       status: 'success',
@@ -154,7 +150,7 @@ export async function executePipelineRun(
         max_pages: run.settings_snapshot.max_pages,
       },
       async () => {
-        const res = await runIntakeStage(db, run, pdfRoots);
+        const res = await runIntakeStage(db, run);
         return { result: res.validated, outputSnapshot: res.outputSnapshot };
       },
     );
@@ -201,59 +197,58 @@ export async function executePipelineRun(
       },
     );
 
-    // Lane 2 (Serialized Atomic Financial Ledger): Stages 4–7 run under ledgerMutex
-    // inside a single IMMEDIATE SQLite transaction so PO budget & duplicate checks never race.
-    const ledgerResult = await ledgerMutex.runExclusive(() => {
-      const pendingLedgerEvents: SseEventPayload[] = [];
+    // Preserve the existing process-local mutex. Stages 4–7 share one PostgreSQL client.
+    const ledgerResult = await ledgerMutex.runExclusive(() =>
+      transaction(db, async (db) => {
+        const pendingLedgerEvents: SseEventPayload[] = [];
 
-      const runLedgerStageInTx = <T>(
-        stage: StageName,
-        inputSnapshot: Record<string, unknown>,
-        fn: () => { result: T; outputSnapshot: Record<string, unknown> },
-      ): T => {
-        const startedAt = nowFn();
-        activeStage = stage;
-        activeStageStartedMs = Date.now();
+        const runLedgerStageInTx = async <T>(
+          stage: StageName,
+          inputSnapshot: Record<string, unknown>,
+          fn: () => Promise<{ result: T; outputSnapshot: Record<string, unknown> }>,
+        ): Promise<T> => {
+          const startedAt = nowFn();
+          activeStage = stage;
+          activeStageStartedMs = performance.now();
 
-        upsertStageRunning(db, run.id, stage, inputSnapshot, startedAt);
-        pendingLedgerEvents.push({
-          event_id: getStageStartedEventId(stage),
-          type: 'stage_started',
-          stage,
-          status: 'running',
-          timestamp: startedAt,
-        });
+          await upsertStageRunning(db, run.id, stage, inputSnapshot, startedAt);
+          pendingLedgerEvents.push({
+            event_id: getStageStartedEventId(stage),
+            type: 'stage_started',
+            stage,
+            status: 'running',
+            timestamp: startedAt,
+          });
 
-        const { result, outputSnapshot } = fn();
-        const endedAt = nowFn();
-        const durationMs = Math.max(0, Date.now() - activeStageStartedMs);
+          const { result, outputSnapshot } = await fn();
+          const endedAt = nowFn();
+          const durationMs = Math.max(0, Math.round(performance.now() - activeStageStartedMs));
 
-        completeStageLog(db, {
-          runId: run.id,
-          stage,
-          status: 'success',
-          output: outputSnapshot,
-          error: null,
-          endedAt,
-          durationMs,
-        });
+          await completeStageLog(db, {
+            runId: run.id,
+            stage,
+            status: 'success',
+            output: outputSnapshot,
+            error: null,
+            endedAt,
+            durationMs,
+          });
 
-        pendingLedgerEvents.push({
-          event_id: getStageCompletedEventId(stage),
-          type: 'stage_completed',
-          stage,
-          status: 'success',
-          timestamp: endedAt,
-          data: outputSnapshot,
-        });
+          pendingLedgerEvents.push({
+            event_id: getStageCompletedEventId(stage),
+            type: 'stage_completed',
+            stage,
+            status: 'success',
+            timestamp: endedAt,
+            data: outputSnapshot,
+          });
 
-        activeStage = null;
-        return result;
-      };
+          activeStage = null;
+          return result;
+        };
 
-      const tx = db.transaction(() => {
         // Stage 4: vendor_check
-        const vendorMatch = runLedgerStageInTx(
+        const vendorMatch = await runLedgerStageInTx(
           'vendor_check',
           {
             vendor_name_norm: normalised.vendor_name_norm,
@@ -261,8 +256,8 @@ export async function executePipelineRun(
             lookalike_threshold: run.settings_snapshot.vendor_match_lookalike_threshold,
             ambiguity_margin: run.settings_snapshot.vendor_match_ambiguity_margin,
           },
-          () => {
-            const res = runVendorCheckStage(db, normalised, run.settings_snapshot);
+          async () => {
+            const res = await runVendorCheckStage(db, normalised, run.settings_snapshot);
             return {
               result: res.vendorMatch,
               outputSnapshot: res.outputSnapshot,
@@ -271,7 +266,7 @@ export async function executePipelineRun(
         );
 
         // Stage 5: po_match
-        const poMatch = runLedgerStageInTx(
+        const poMatch = await runLedgerStageInTx(
           'po_match',
           {
             po_references_norm: normalised.po_references_norm,
@@ -279,8 +274,8 @@ export async function executePipelineRun(
             matched_vendor_id: vendorMatch.matched_vendor?.id ?? null,
             as_of: asOf,
           },
-          () => {
-            const res = runPoMatchStage(db, normalised, vendorMatch, asOf);
+          async () => {
+            const res = await runPoMatchStage(db, normalised, vendorMatch, asOf);
             return {
               result: res.poMatch,
               outputSnapshot: res.outputSnapshot,
@@ -289,7 +284,7 @@ export async function executePipelineRun(
         );
 
         // Stage 6: rules
-        const rulesOut = runLedgerStageInTx(
+        const rulesOut = await runLedgerStageInTx(
           'rules',
           {
             run_id: run.id,
@@ -298,8 +293,8 @@ export async function executePipelineRun(
             po_id: poMatch.po?.id ?? null,
             as_of: asOf,
           },
-          () => {
-            const res = runRulesStage(db, {
+          async () => {
+            const res = await runRulesStage(db, {
               runId: run.id,
               invoice: normalised,
               vendorMatch,
@@ -315,15 +310,15 @@ export async function executePipelineRun(
         );
 
         // Stage 7: decision
-        const decisionOutcome = runLedgerStageInTx(
+        const decisionOutcome = await runLedgerStageInTx(
           'decision',
           {
             vendor_outcome: vendorMatch.outcome,
             po_outcome: poMatch.outcome,
             rule_count: rulesOut.rules.length,
           },
-          () => {
-            const res = runDecisionStage(db, {
+          async () => {
+            const res = await runDecisionStage(db, {
               runId: run.id,
               normalised,
               vendorMatch,
@@ -345,10 +340,8 @@ export async function executePipelineRun(
           decisionOutcome,
           events: pendingLedgerEvents,
         };
-      });
-
-      return tx.immediate();
-    });
+      }),
+    );
 
     for (const ev of ledgerResult.events) {
       publish(ev);
@@ -359,8 +352,8 @@ export async function executePipelineRun(
     // Lane 1 (Parallel Finalization): Stage 8 (explanation) runs outside ledgerMutex.
     const expStartedAt = nowFn();
     activeStage = 'explanation';
-    activeStageStartedMs = Date.now();
-    upsertStageRunning(
+    activeStageStartedMs = performance.now();
+    await upsertStageRunning(
       db,
       run.id,
       'explanation',
@@ -392,14 +385,14 @@ export async function executePipelineRun(
     });
 
     const expEndedAt = nowFn();
-    const expDurationMs = Math.max(0, Date.now() - activeStageStartedMs);
-    db.transaction(() => {
-      updateRun(db, run.id, {
+    const expDurationMs = Math.max(0, Math.round(performance.now() - activeStageStartedMs));
+    await transaction(db, async (db) => {
+      await updateRun(db, run.id, {
         explanation: expStage.result.explanation,
         status: 'completed',
         completed_at: expEndedAt,
       });
-      completeStageLog(db, {
+      await completeStageLog(db, {
         runId: run.id,
         stage: 'explanation',
         status: 'success',
@@ -408,7 +401,7 @@ export async function executePipelineRun(
         endedAt: expEndedAt,
         durationMs: expDurationMs,
       });
-    })();
+    });
 
     publish({
       event_id: getStageCompletedEventId('explanation'),
@@ -433,16 +426,16 @@ export async function executePipelineRun(
     const message = safeErrorMessage(err);
     const failedStage: StageName = activeStage ?? 'intake';
     const failedIndex = getStageIndex(failedStage);
-    const durationMs = Math.max(0, Date.now() - activeStageStartedMs);
+    const durationMs = Math.max(0, Math.round(performance.now() - activeStageStartedMs));
 
-    const hasExistingStageLog = listStageLogsByRunId(db, run.id).some(
+    const hasExistingStageLog = (await listStageLogsByRunId(db, run.id)).some(
       (log) => log.stage === failedStage,
     );
     if (!hasExistingStageLog) {
-      upsertStageRunning(db, run.id, failedStage, null, failedAt);
+      await upsertStageRunning(db, run.id, failedStage, null, failedAt);
     }
 
-    completeStageLog(db, {
+    await completeStageLog(db, {
       runId: run.id,
       stage: failedStage,
       status: 'failed',
@@ -454,10 +447,10 @@ export async function executePipelineRun(
 
     const remainingStages = STAGE_ORDER.slice(failedIndex + 1);
     if (remainingStages.length > 0) {
-      markRemainingStagesSkipped(db, run.id, remainingStages, failedAt);
+      await markRemainingStagesSkipped(db, run.id, remainingStages, failedAt);
     }
 
-    updateRun(db, run.id, {
+    await updateRun(db, run.id, {
       status: 'failed',
       decision: null,
       risk_score: null,

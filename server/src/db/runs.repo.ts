@@ -25,52 +25,23 @@ import {
   type SettingsMap,
   type SortDirection,
 } from '@volt/shared';
-import type { SqliteDb } from './connection.js';
+import { storePdf } from './uploaded-files.repo.js';
+import { OWNER_ID, transaction, safeInteger, type Database } from './connection.js';
 import { getAllSettings } from './settings.repo.js';
 import { listStageLogsByRunId } from './stage-logs.repo.js';
-
-interface RunRow {
-  id: string;
-  status: string;
-  origin: string;
-  file_name: string;
-  file_path: string;
-  file_hash: string | null;
-  vendor_id: string | null;
-  vendor_name_norm: string | null;
-  po_id: string | null;
-  invoice_number_norm: string | null;
-  invoice_date: string | null;
-  invoice_total_cents: number | null;
-  decision: string | null;
-  risk_score: number | null;
-  decision_reasons: string | null;
-  billed_lines: string | null;
-  explanation: string | null;
-  vendor_email_draft: string | null;
-  reviewer_decision: string | null;
-  reviewer_note: string | null;
-  reviewed_at: string | null;
-  settings_snapshot: string;
-  error_message: string | null;
-  created_at: string;
-  completed_at: string | null;
-}
 
 export interface CreateRunInput {
   id: string;
   status?: RunStatus;
   origin: RunOrigin;
   file_name: string;
-  file_path: string;
-  file_hash?: string | null;
+  content: Buffer;
   settings_snapshot: SettingsMap;
   created_at?: string;
 }
 
 export interface UpdateRunInput {
   status?: RunStatus;
-  file_hash?: string | null;
   vendor_id?: string | null;
   vendor_name_norm?: string | null;
   po_id?: string | null;
@@ -128,88 +99,62 @@ export interface RunExportRow {
   completed_at: string | null;
 }
 
-const SORT_COLUMN_SQL: Record<
-  RunSortField,
-  { expr: string; collate?: 'NOCASE' }
-> = {
-  created_at: { expr: 'runs.created_at' },
-  invoice_number: {
-    expr: "NULLIF(runs.invoice_number_norm, '')",
-    collate: 'NOCASE',
-  },
-  vendor: {
-    expr: "COALESCE(NULLIF(v.name, ''), NULLIF(runs.vendor_name_norm, ''))",
-    collate: 'NOCASE',
-  },
-  invoice_total_cents: { expr: 'runs.invoice_total_cents' },
-  invoice_date: { expr: 'runs.invoice_date' },
-  decision: { expr: 'runs.decision' },
-  risk_score: { expr: 'runs.risk_score' },
+const SORT_COLUMN_SQL: Record<RunSortField, string> = {
+  created_at: 'runs.created_at',
+  invoice_number: "lower(NULLIF(runs.invoice_number_norm, ''))",
+  vendor: "lower(COALESCE(NULLIF(v.name, ''), NULLIF(runs.vendor_name_norm, '')))",
+  invoice_total_cents: 'runs.invoice_total_cents',
+  invoice_date: 'runs.invoice_date',
+  decision: 'runs.decision',
+  risk_score: 'runs.risk_score',
 };
 
 function buildRunsOrderBySql(
   sortBy: RunSortField = 'created_at',
   sortDir: SortDirection = 'desc',
 ): string {
-  const column = SORT_COLUMN_SQL[sortBy];
-  const directionSql = sortDir === 'asc' ? 'ASC' : 'DESC';
-  const collateSql = column.collate ? ` COLLATE ${column.collate}` : '';
-  return `ORDER BY CASE WHEN ${column.expr} IS NULL THEN 1 ELSE 0 END ASC, ${column.expr}${collateSql} ${directionSql}, runs.created_at DESC, runs.id ASC`;
+  const direction = sortDir === 'asc' ? 'ASC' : 'DESC';
+  return `ORDER BY ${SORT_COLUMN_SQL[sortBy]} ${direction} NULLS LAST, runs.created_at DESC, runs.id ASC`;
 }
 
 function buildRunsWhereClause(filters: ListRunsFilters): {
   whereSql: string;
   params: unknown[];
 } {
-  const clauses: string[] = [];
-  const params: unknown[] = [];
-
+  const clauses = ['runs.owner_id = $1'];
+  const params: unknown[] = [OWNER_ID];
+  const bind = (value: string) => `$${params.push(value)}`;
   if (filters.decision === 'needs_attention') {
     clauses.push("runs.decision IN ('Flag for review', 'Request info')");
   } else if (filters.decision && filters.decision !== 'all') {
-    clauses.push('runs.decision = ?');
-    params.push(filters.decision);
+    clauses.push(`runs.decision = ${bind(filters.decision)}`);
   }
-  if (filters.status && filters.status !== 'all') {
-    clauses.push('runs.status = ?');
-    params.push(filters.status);
-  }
-  if (filters.vendorId) {
-    clauses.push('runs.vendor_id = ?');
-    params.push(filters.vendorId);
-  }
-  if (filters.poId) {
-    clauses.push('runs.po_id = ?');
-    params.push(filters.poId);
-  }
+  if (filters.status && filters.status !== 'all')
+    clauses.push(`runs.status = ${bind(filters.status)}`);
+  if (filters.vendorId) clauses.push(`runs.vendor_id = ${bind(filters.vendorId)}`);
+  if (filters.poId) clauses.push(`runs.po_id = ${bind(filters.poId)}`);
   if (filters.vendor) {
-    const pattern = `%${escapeLikePattern(filters.vendor.toLowerCase())}%`;
+    const pattern = bind(`%${escapeLikePattern(filters.vendor)}%`);
     clauses.push(
-      `(runs.vendor_id = ? OR LOWER(COALESCE(v.name, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(runs.vendor_name_norm, '')) LIKE ? ESCAPE '\\')`,
+      `(runs.vendor_id = ${bind(filters.vendor)} OR v.name ILIKE ${pattern} OR runs.vendor_name_norm ILIKE ${pattern})`,
     );
-    params.push(filters.vendor, pattern, pattern);
   }
-  if (filters.dateFrom) {
-    clauses.push('runs.created_at >= ?');
-    params.push(filters.dateFrom);
+  if (filters.dateFrom) clauses.push(`runs.created_at >= ${bind(filters.dateFrom)}`);
+  if (filters.dateTo) clauses.push(`runs.created_at <= ${bind(filters.dateTo)}`);
+  const term = filters.search ?? filters.q;
+  if (term) {
+    const pattern = bind(`%${escapeLikePattern(term)}%`);
+    const fields = [
+      'runs.id',
+      'runs.file_name',
+      'runs.invoice_number_norm',
+      'v.name',
+      'runs.vendor_name_norm',
+      'runs.po_id',
+    ];
+    clauses.push('(' + fields.map((field) => `${field} ILIKE ${pattern}`).join(' OR ') + ')');
   }
-  if (filters.dateTo) {
-    clauses.push('runs.created_at <= ?');
-    params.push(filters.dateTo);
-  }
-  const searchTerm = filters.search ?? filters.q;
-  if (searchTerm) {
-    const pattern = `%${escapeLikePattern(searchTerm.toLowerCase())}%`;
-    clauses.push(
-      `(LOWER(runs.id) LIKE ? ESCAPE '\\' OR LOWER(runs.file_name) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(runs.invoice_number_norm, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(v.name, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(runs.vendor_name_norm, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(runs.po_id, '')) LIKE ? ESCAPE '\\')`,
-    );
-    params.push(pattern, pattern, pattern, pattern, pattern, pattern);
-  }
-
-  return {
-    whereSql: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '',
-    params,
-  };
+  return { whereSql: `WHERE ${clauses.join(' AND ')}`, params };
 }
 
 export interface ListRunsResult {
@@ -217,21 +162,6 @@ export interface ListRunsResult {
   total: number;
   page: number;
   pageSize: number;
-}
-
-function mapRunRow(row: RunRow): RunRecord {
-  return RunRecordSchema.parse({
-    ...row,
-    decision_reasons:
-      row.decision_reasons !== null
-        ? DecisionReasonSchema.array().parse(JSON.parse(row.decision_reasons))
-        : null,
-    billed_lines:
-      row.billed_lines !== null
-        ? BilledLineSchema.array().parse(JSON.parse(row.billed_lines))
-        : null,
-    settings_snapshot: SettingsMapSchema.parse(JSON.parse(row.settings_snapshot)),
-  });
 }
 
 function extractNestedPayload(
@@ -245,71 +175,54 @@ function extractNestedPayload(
   return output;
 }
 
-function insertRunRow(db: SqliteDb, input: CreateRunInput): RunRecord {
-  const status = input.status ?? 'queued';
-  const createdAt = input.created_at ?? new Date().toISOString();
-  const settings = SettingsMapSchema.parse(input.settings_snapshot);
-
-  db.prepare(
-    `INSERT INTO runs (
-       id, status, origin, file_name, file_path, file_hash,
-       settings_snapshot, created_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    input.id,
-    status,
-    input.origin,
-    input.file_name,
-    input.file_path,
-    input.file_hash ?? null,
-    JSON.stringify(settings),
-    createdAt,
-  );
-
-  const created = getRunById(db, input.id);
-  if (!created) {
-    throw new Error(`Run missing immediately after insert (${input.id})`);
-  }
-  return created;
+export async function createRun(db: Database, input: CreateRunInput): Promise<RunRecord> {
+  return transaction(db, async (client) => {
+    const file = await storePdf(client, input.file_name, input.content);
+    const { rows } = await client.query(
+      `INSERT INTO runs (owner_id,id,status,origin,file_name,uploaded_file_id,file_hash,settings_snapshot,created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+      [
+        OWNER_ID,
+        input.id,
+        input.status ?? 'queued',
+        input.origin,
+        file.fileName,
+        file.id,
+        file.hash,
+        SettingsMapSchema.parse(input.settings_snapshot),
+        input.created_at ?? new Date().toISOString(),
+      ],
+    );
+    return RunRecordSchema.parse(rows[0]);
+  });
 }
 
-/**
- * Create a new run record (initially queued unless status is specified).
- */
-export function createRun(db: SqliteDb, input: CreateRunInput): RunRecord {
-  return insertRunRow(db, input);
+export async function createRunsBatch(
+  db: Database,
+  inputs: readonly CreateRunInput[],
+): Promise<RunRecord[]> {
+  return transaction(db, async (client) => {
+    const runs: RunRecord[] = [];
+    for (const input of inputs) runs.push(await createRun(client, input));
+    return runs;
+  });
 }
 
-/**
- * Atomically insert multiple run records inside one IMMEDIATE SQLite transaction.
- */
-export function createRunsBatch(
-  db: SqliteDb,
-  inputs: ReadonlyArray<CreateRunInput>,
-): RunRecord[] {
-  const tx = db.transaction((): RunRecord[] =>
-    inputs.map((input) => insertRunRow(db, input)),
-  );
-  return tx.immediate();
-}
-
-export function getRunById(db: SqliteDb, id: string): RunRecord | null {
-  const row = db
-    .prepare('SELECT * FROM runs WHERE id = ?')
-    .get(id) as RunRow | undefined;
-  return row ? mapRunRow(row) : null;
+export async function getRunById(db: Database, id: string): Promise<RunRecord | null> {
+  const { rows } = await db.query('SELECT * FROM runs WHERE owner_id=$1 AND id=$2', [OWNER_ID, id]);
+  return rows[0] ? RunRecordSchema.parse(rows[0]) : null;
 }
 
 /**
  * Fetch a run together with its stage logs and parsed audit/extracted payloads.
  */
-export function getRunDetailById(db: SqliteDb, id: string): RunDetail | null {
-  const run = getRunById(db, id);
+export async function getRunDetailById(db: Database, id: string): Promise<RunDetail | null> {
+  const run = await getRunById(db, id);
   if (!run) {
     return null;
   }
 
-  const stageLogs = listStageLogsByRunId(db, id);
+  const stageLogs = await listStageLogsByRunId(db, id);
 
   let extracted: ExtractedInvoice | null = null;
   let normalised: NormalisedInvoice | null = null;
@@ -365,21 +278,19 @@ export function getRunDetailById(db: SqliteDb, id: string): RunDetail | null {
 /**
  * Update mutable fields on a run row inside a parameterized statement.
  */
-export function updateRun(
-  db: SqliteDb,
+export async function updateRun(
+  db: Database,
   id: string,
   patch: UpdateRunInput,
-): RunRecord {
+): Promise<RunRecord> {
   const assignments: string[] = [];
-  const params: unknown[] = [];
+  const params: unknown[] = [OWNER_ID, id];
 
   const pushField = (column: string, value: unknown): void => {
-    assignments.push(`${column} = ?`);
-    params.push(value);
+    assignments.push(`${column} = $${params.push(value)}`);
   };
 
   if (patch.status !== undefined) pushField('status', patch.status);
-  if (patch.file_hash !== undefined) pushField('file_hash', patch.file_hash);
   if (patch.vendor_id !== undefined) pushField('vendor_id', patch.vendor_id);
   if (patch.vendor_name_norm !== undefined) pushField('vendor_name_norm', patch.vendor_name_norm);
   if (patch.po_id !== undefined) pushField('po_id', patch.po_id);
@@ -388,7 +299,10 @@ export function updateRun(
   }
   if (patch.invoice_date !== undefined) pushField('invoice_date', patch.invoice_date);
   if (patch.invoice_total_cents !== undefined) {
-    pushField('invoice_total_cents', patch.invoice_total_cents);
+    pushField(
+      'invoice_total_cents',
+      patch.invoice_total_cents === null ? null : safeInteger(patch.invoice_total_cents),
+    );
   }
   if (patch.decision !== undefined) pushField('decision', patch.decision);
   if (patch.risk_score !== undefined) pushField('risk_score', patch.risk_score);
@@ -421,36 +335,28 @@ export function updateRun(
   if (patch.completed_at !== undefined) pushField('completed_at', patch.completed_at);
 
   if (assignments.length === 0) {
-    const existing = getRunById(db, id);
+    const existing = await getRunById(db, id);
     if (!existing) {
       throw new Error(`Run not found (${id})`);
     }
     return existing;
   }
 
-  params.push(id);
-  const info = db
-    .prepare(`UPDATE runs SET ${assignments.join(', ')} WHERE id = ?`)
-    .run(...params);
-
-  if (info.changes === 0) {
-    throw new Error(`Run not found (${id})`);
-  }
-
-  const updated = getRunById(db, id);
-  if (!updated) {
-    throw new Error(`Run missing after update (${id})`);
-  }
-  return updated;
+  const { rows } = await db.query(
+    `UPDATE runs SET ${assignments.join(', ')} WHERE owner_id=$1 AND id=$2 RETURNING *`,
+    params,
+  );
+  if (!rows[0]) throw new Error(`Run not found (${id})`);
+  return RunRecordSchema.parse(rows[0]);
 }
 
 /**
  * List runs with optional filters and pagination.
  */
-export function listRuns(
-  db: SqliteDb,
+export async function listRuns(
+  db: Database,
   filters: ListRunsFilters = {},
-): ListRunsResult {
+): Promise<ListRunsResult> {
   const page = Math.max(1, filters.page ?? 1);
   const pageSize = Math.min(100, Math.max(1, filters.pageSize ?? 20));
   const offset = (page - 1) * pageSize;
@@ -458,29 +364,15 @@ export function listRuns(
   const { whereSql, params } = buildRunsWhereClause(filters);
   const orderBySql = buildRunsOrderBySql(filters.sortBy, filters.sortDir);
 
-  const countRow = db
-    .prepare(
-      `SELECT COUNT(*) AS total
-       FROM runs
-       LEFT JOIN vendors v ON runs.vendor_id = v.id
-       ${whereSql}`,
-    )
-    .get(...params) as { total: number };
-
-  const rows = db
-    .prepare(
-      `SELECT runs.*
-       FROM runs
-       LEFT JOIN vendors v ON runs.vendor_id = v.id
-       ${whereSql}
-       ${orderBySql}
-       LIMIT ? OFFSET ?`,
-    )
-    .all(...params, pageSize, offset) as RunRow[];
-
+  const source = `FROM runs LEFT JOIN vendors v ON runs.owner_id=v.owner_id AND runs.vendor_id=v.id ${whereSql}`;
+  const count = await db.query<{ total: number }>(`SELECT count(*) AS total ${source}`, params);
+  const { rows } = await db.query(
+    `SELECT runs.* ${source} ${orderBySql} LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+    [...params, pageSize, offset],
+  );
   return {
-    items: rows.map(mapRunRow),
-    total: countRow.total,
+    items: RunRecordSchema.array().parse(rows),
+    total: count.rows[0].total,
     page,
     pageSize,
   };
@@ -500,10 +392,10 @@ interface ExportSqlRow {
   risk_score: number | null;
   reviewer_decision: string | null;
   completed_at: string | null;
-  normalisation_output: string | null;
+  normalisation_output: Record<string, unknown> | null;
 }
 
-function parseNormalisationOutput(rawOutput: string | null): {
+function parseNormalisationOutput(obj: Record<string, unknown> | null): {
   subtotalCents: number | null;
   taxCents: number | null;
   totalCents: number | null;
@@ -519,61 +411,49 @@ function parseNormalisationOutput(rawOutput: string | null): {
     invoiceNumber: null,
     poNumber: null,
   };
-  if (!rawOutput) {
-    return empty;
-  }
-  try {
-    const parsed: unknown = JSON.parse(rawOutput);
-    if (!parsed || typeof parsed !== 'object') {
-      return empty;
-    }
-    const obj = parsed as Record<string, unknown>;
-    return {
-      subtotalCents:
-        typeof obj.subtotal_cents === 'number' && Number.isFinite(obj.subtotal_cents)
-          ? obj.subtotal_cents
-          : null,
-      taxCents:
-        typeof obj.tax_cents === 'number' && Number.isFinite(obj.tax_cents)
-          ? obj.tax_cents
-          : null,
-      totalCents:
-        typeof obj.total_cents === 'number' && Number.isFinite(obj.total_cents)
-          ? obj.total_cents
-          : null,
-      currencyIso:
-        typeof obj.currency_iso === 'string' && obj.currency_iso.trim().length > 0
-          ? obj.currency_iso.trim()
-          : null,
-      invoiceNumber:
-        typeof obj.invoice_number === 'string' && obj.invoice_number.trim().length > 0
-          ? obj.invoice_number.trim()
-          : null,
-      poNumber:
-        typeof obj.po_number === 'string' && obj.po_number.trim().length > 0
-          ? obj.po_number.trim()
-          : null,
-    };
-  } catch {
-    return empty;
-  }
+  if (!obj) return empty;
+  return {
+    subtotalCents:
+      typeof obj.subtotal_cents === 'number' && Number.isSafeInteger(obj.subtotal_cents)
+        ? obj.subtotal_cents
+        : null,
+    taxCents:
+      typeof obj.tax_cents === 'number' && Number.isSafeInteger(obj.tax_cents)
+        ? obj.tax_cents
+        : null,
+    totalCents:
+      typeof obj.total_cents === 'number' && Number.isSafeInteger(obj.total_cents)
+        ? obj.total_cents
+        : null,
+    currencyIso:
+      typeof obj.currency_iso === 'string' && obj.currency_iso.trim().length > 0
+        ? obj.currency_iso.trim()
+        : null,
+    invoiceNumber:
+      typeof obj.invoice_number === 'string' && obj.invoice_number.trim().length > 0
+        ? obj.invoice_number.trim()
+        : null,
+    poNumber:
+      typeof obj.po_number === 'string' && obj.po_number.trim().length > 0
+        ? obj.po_number.trim()
+        : null,
+  };
 }
 
 /**
  * Retrieve filtered and sorted runs for ERP CSV export in a single joined query.
  */
-export function getRunsForExport(
-  db: SqliteDb,
+export async function getRunsForExport(
+  db: Database,
   filters: ListRunsFilters = {},
   maxRows = 10_000,
-): RunExportRow[] {
+): Promise<RunExportRow[]> {
   const { whereSql, params } = buildRunsWhereClause(filters);
   const orderBySql = buildRunsOrderBySql(filters.sortBy, filters.sortDir);
   const safeLimit = Math.max(1, Math.min(10_000, maxRows));
 
-  const rows = db
-    .prepare(
-      `SELECT
+  const { rows } = await db.query<ExportSqlRow>(
+    `SELECT
          runs.id AS run_id,
          runs.status AS status,
          runs.decision AS decision,
@@ -589,17 +469,17 @@ export function getRunsForExport(
          runs.completed_at AS completed_at,
          sl.output AS normalisation_output
        FROM runs
-       LEFT JOIN vendors v ON runs.vendor_id = v.id
-       LEFT JOIN purchase_orders po ON runs.po_id = po.id
+       LEFT JOIN vendors v ON runs.owner_id=v.owner_id AND runs.vendor_id = v.id
+       LEFT JOIN purchase_orders po ON runs.owner_id=po.owner_id AND runs.po_id = po.id
        LEFT JOIN stage_logs sl
-         ON sl.run_id = runs.id
+         ON sl.owner_id=runs.owner_id AND sl.run_id = runs.id
          AND sl.stage = 'normalisation'
          AND sl.status = 'success'
        ${whereSql}
        ${orderBySql}
-       LIMIT ?`,
-    )
-    .all(...params, safeLimit) as ExportSqlRow[];
+       LIMIT $${params.length + 1}`,
+    [...params, safeLimit],
+  );
 
   return rows.map((row) => {
     const norm = parseNormalisationOutput(row.normalisation_output);
@@ -629,40 +509,32 @@ export function getRunsForExport(
  * - Include any prior run with reviewer_decision = 'rejected'.
  * - Exclude Request info and Failed runs unless explicitly reviewer-rejected.
  */
-export function findDuplicateCandidates(
-  db: SqliteDb,
+export async function findDuplicateCandidates(
+  db: Database,
   excludeRunId: string,
-): RunRecord[] {
-  const rows = db
-    .prepare(
-      `SELECT *
-       FROM runs
-       WHERE id != ?
-         AND (
-           (status = 'completed' AND decision IN ('Approve', 'Flag for review', 'Reject'))
-           OR reviewer_decision = 'rejected'
-         )
-       ORDER BY created_at DESC, id DESC`,
-    )
-    .all(excludeRunId) as RunRow[];
-
-  return rows.map(mapRunRow);
+): Promise<RunRecord[]> {
+  const { rows } = await db.query(
+    `SELECT * FROM runs WHERE owner_id=$1 AND id<>$2 AND (
+      (status='completed' AND decision IN ('Approve','Flag for review','Reject')) OR reviewer_decision='rejected')
+      ORDER BY created_at DESC,id DESC`,
+    [OWNER_ID, excludeRunId],
+  );
+  return RunRecordSchema.array().parse(rows);
 }
 
 export type PrepareRerunResult =
-  | { ok: true; run: RunRecord }
-  | { ok: false; reason: 'not_found' | 'in_progress' };
+  { ok: true; run: RunRecord } | { ok: false; reason: 'not_found' | 'in_progress' };
 
 /**
  * Atomically reset derived fields, clear stage logs, refresh settings_snapshot,
- * and re-queue an existing completed/failed run inside an IMMEDIATE transaction.
+ * and re-queue an existing completed/failed run in one transaction.
  */
-export function prepareRunForRerunTransactionally(
-  db: SqliteDb,
+export async function prepareRunForRerunTransactionally(
+  db: Database,
   runId: string,
-): PrepareRerunResult {
-  const tx = db.transaction((): PrepareRerunResult => {
-    const existing = getRunById(db, runId);
+): Promise<PrepareRerunResult> {
+  return transaction(db, async (db): Promise<PrepareRerunResult> => {
+    const existing = await getRunById(db, runId);
     if (!existing) {
       return { ok: false, reason: 'not_found' };
     }
@@ -670,12 +542,12 @@ export function prepareRunForRerunTransactionally(
       return { ok: false, reason: 'in_progress' };
     }
 
-    const freshSettings = getAllSettings(db);
+    const freshSettings = await getAllSettings(db);
 
-    db.prepare(
+    const { rows } = await db.query(
       `UPDATE runs
        SET status = 'queued',
-           settings_snapshot = ?,
+           settings_snapshot = $3,
            vendor_id = NULL,
            vendor_name_norm = NULL,
            po_id = NULL,
@@ -693,35 +565,28 @@ export function prepareRunForRerunTransactionally(
            reviewed_at = NULL,
            error_message = NULL,
            completed_at = NULL
-       WHERE id = ?`,
-    ).run(JSON.stringify(freshSettings), runId);
-
-    db.prepare('DELETE FROM stage_logs WHERE run_id = ?').run(runId);
-
-    const updated = getRunById(db, runId);
-    if (!updated) {
-      throw new Error(`Run missing immediately after rerun reset (${runId})`);
-    }
-    return { ok: true, run: updated };
+       WHERE owner_id=$1 AND id=$2 AND status IN ('completed','failed') RETURNING *`,
+      [OWNER_ID, runId, freshSettings],
+    );
+    if (!rows[0]) return { ok: false, reason: 'in_progress' };
+    await db.query('DELETE FROM stage_logs WHERE owner_id=$1 AND run_id=$2', [OWNER_ID, runId]);
+    return { ok: true, run: RunRecordSchema.parse(rows[0]) };
   });
-
-  return tx.immediate();
 }
 
-export function countRuns(db: SqliteDb): number {
-  const row = db
-    .prepare('SELECT COUNT(*) AS count FROM runs')
-    .get() as { count: number };
-  return row.count;
+export async function countRuns(db: Database): Promise<number> {
+  const { rows } = await db.query<{ count: number }>(
+    'SELECT count(*) AS count FROM runs WHERE owner_id=$1',
+    [OWNER_ID],
+  );
+  return rows[0].count;
 }
 
-/**
- * Aggregate dashboard summary counts from runs.
- */
-export function getRunStats(db: SqliteDb): RunStats {
-  const row = db
-    .prepare(
-      `SELECT
+export async function getRunStats(db: Database): Promise<RunStats> {
+  const {
+    rows: [row],
+  } = await db.query<Record<string, number | null>>(
+    `SELECT
          COUNT(*) AS total_runs,
          SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_runs,
          SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_runs,
@@ -730,18 +595,9 @@ export function getRunStats(db: SqliteDb): RunStats {
          SUM(CASE WHEN status = 'completed' AND decision = 'Flag for review' THEN 1 ELSE 0 END) AS flag_count,
          SUM(CASE WHEN status = 'completed' AND decision = 'Reject' THEN 1 ELSE 0 END) AS reject_count,
          SUM(CASE WHEN status = 'completed' AND decision = 'Request info' THEN 1 ELSE 0 END) AS request_info_count
-       FROM runs`,
-    )
-    .get() as {
-    total_runs: number;
-    completed_runs: number | null;
-    failed_runs: number | null;
-    active_runs: number | null;
-    approve_count: number | null;
-    flag_count: number | null;
-    reject_count: number | null;
-    request_info_count: number | null;
-  };
+       FROM runs WHERE owner_id=$1`,
+    [OWNER_ID],
+  );
 
   return RunStatsSchema.parse({
     total_runs: row.total_runs,

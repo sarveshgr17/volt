@@ -1,7 +1,7 @@
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { testDatabaseUrl } from './postgres.js';
+import { readdirSync, readFileSync } from 'node:fs';
 import type http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ApiErrorSchema, AuthSessionResponseSchema } from '@volt/shared';
 import express from 'express';
@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createApp, type CreateAppOptions } from '../app.js';
 import { loadEnv, REPO_ROOT, type AppEnv } from '../config/env.js';
 import { bootstrapServer } from '../index.js';
-import { openDatabase, type SqliteDb } from '../db/connection.js';
+import { openDatabase, type DbPool } from '../db/connection.js';
 import { runMigrations } from '../db/migrations.js';
 import { seedReferenceData } from '../db/seed.js';
 import { AdminSessionStore } from '../middleware/auth.js';
@@ -26,32 +26,26 @@ import {
 
 interface RunningServer {
   baseUrl: string;
-  db: SqliteDb;
+  db: DbPool;
   env: AppEnv;
   close: () => Promise<void>;
 }
 
 const openServers: RunningServer[] = [];
-const tempDirs: string[] = [];
 
 async function startTestApp(
   envOverrides: NodeJS.ProcessEnv = {},
   appOptions: CreateAppOptions = {},
 ): Promise<RunningServer> {
-  const dir = mkdtempSync(path.join(tmpdir(), 'volt-sec-'));
-  tempDirs.push(dir);
-  const dbPath = path.join(dir, 'test.db');
-  const uploadDir = path.join(dir, 'uploads');
-  mkdirSync(uploadDir, { recursive: true });
+  const dbUrl = await testDatabaseUrl();
 
-  const db = openDatabase(dbPath);
-  runMigrations(db);
-  seedReferenceData(db);
+  const db = openDatabase(dbUrl);
+  await runMigrations(db);
+  await seedReferenceData(db);
 
   const env = loadEnv({
     NODE_ENV: 'test',
-    DATABASE_PATH: dbPath,
-    UPLOAD_DIR: uploadDir,
+    DATABASE_URL: dbUrl,
     DEMO_MODE: 'true',
     ...envOverrides,
   });
@@ -70,11 +64,10 @@ async function startTestApp(
     db,
     env,
     close: () =>
-      new Promise((resolve) => {
+      new Promise((resolve, reject) => {
         server.closeAllConnections();
         server.close(() => {
-          db.close();
-          resolve();
+          void db.end().then(resolve,reject);
         });
       }),
   };
@@ -92,10 +85,6 @@ afterEach(async () => {
   while (openServers.length > 0) {
     const srv = openServers.pop();
     if (srv) await srv.close();
-  }
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -580,7 +569,7 @@ describe('Security hardening checks', () => {
     const geminiSecret = 'AIzaSyFakeSecretValueNeverExpose987654';
 
     // Invalid boolean value fails closed at startup config validation
-    expect(() => loadEnv({ APP_ACCESS_PASSWORD_ENABLED: 'maybe' })).toThrow();
+    expect(() => loadEnv({ DATABASE_URL: 'postgresql://localhost/volt_test', APP_ACCESS_PASSWORD_ENABLED: 'maybe' })).toThrow();
 
     // 1. Private mode explicitly enabled in development even without ADMIN_SECRET fails closed
     const lockedDevNoSecret = await startTestApp({
@@ -859,24 +848,21 @@ describe('Security hardening checks', () => {
     expect(ApiErrorSchema.parse(await forbiddenResetRes.json()).error.code).toBe('RESET_FORBIDDEN');
 
     // 7. Server startup logs never emit secret values, and client/src never reads env/storage secrets
-    const bootDir = mkdtempSync(path.join(tmpdir(), 'volt-boot-'));
-    tempDirs.push(bootDir);
     const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined);
-    let bootedDbClose: (() => void) | null = null;
+    let bootedDbClose: (() => Promise<void>) | null = null;
     try {
-      const booted = bootstrapServer({
+      const booted = await bootstrapServer({
         rawEnv: {
           NODE_ENV: 'production',
           APP_ACCESS_PASSWORD_ENABLED: 'false',
           DEMO_MODE: 'false',
-          DATABASE_PATH: path.join(bootDir, 'app.db'),
-          UPLOAD_DIR: path.join(bootDir, 'uploads'),
+          DATABASE_URL: await testDatabaseUrl(),
           ADMIN_SECRET: siteSecret,
           ADMIN_RESET_SECRET: resetSecret,
           GEMINI_API_KEY: geminiSecret,
         },
       });
-      bootedDbClose = () => booted.db.close();
+      bootedDbClose = () => booted.db.end();
       const loggedText = infoSpy.mock.calls.flat().map(String).join('\n');
       expect(loggedText).toContain('sitePasswordEnabled=false');
       expect(loggedText).not.toContain(siteSecret);
@@ -884,7 +870,7 @@ describe('Security hardening checks', () => {
       expect(loggedText).not.toContain(geminiSecret);
     } finally {
       infoSpy.mockRestore();
-      bootedDbClose?.();
+      await bootedDbClose?.();
     }
 
     const collectFiles = (dir: string): string[] => {

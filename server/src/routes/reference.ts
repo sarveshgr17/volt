@@ -11,8 +11,9 @@ import {
   VendorsListResponseSchema,
 } from '@volt/shared';
 import type { AppEnv } from '../config/env.js';
-import type { SqliteDb } from '../db/connection.js';
+import type { Database } from '../db/connection.js';
 import {
+  getPurchaseOrderById,
   getPurchaseOrderWithBalanceById,
   listPurchaseOrdersWithBalances,
 } from '../db/purchase-orders.repo.js';
@@ -56,10 +57,12 @@ import {
   updateVendor,
   VendorRegistrationError,
 } from '../services/vendor-registration.js';
+import { storePdf } from '../db/uploaded-files.repo.js';
+import { sendPdf } from './pdf.js';
 import { sendApiError } from './api-error.js';
 
 export interface ReferenceRouterOptions {
-  db: SqliteDb;
+  db: Database;
   env?: Pick<AppEnv, 'geminiApiKey' | 'geminiModel' | 'geminiFallbackModel'>;
   testInvoicesDir?: string;
   poExtractionGeminiClient?: GeminiTextClient;
@@ -90,8 +93,7 @@ export function createReferenceRouter(options: ReferenceRouterOptions): Router {
 
   const createVendorRateLimiter = createIpRateLimiter({
     maxRequests:
-      options.rateLimits?.createVendor?.maxRequests ??
-      DEFAULT_VENDOR_CREATE_RATE_LIMIT.maxRequests,
+      options.rateLimits?.createVendor?.maxRequests ?? DEFAULT_VENDOR_CREATE_RATE_LIMIT.maxRequests,
     windowMs:
       options.rateLimits?.createVendor?.windowMs ?? DEFAULT_VENDOR_CREATE_RATE_LIMIT.windowMs,
     nowMs: options.rateLimits?.createVendor?.nowMs,
@@ -105,8 +107,7 @@ export function createReferenceRouter(options: ReferenceRouterOptions): Router {
       options.rateLimits?.extractPurchaseOrder?.maxRequests ??
       DEFAULT_PO_EXTRACT_RATE_LIMIT.maxRequests,
     windowMs:
-      options.rateLimits?.extractPurchaseOrder?.windowMs ??
-      DEFAULT_PO_EXTRACT_RATE_LIMIT.windowMs,
+      options.rateLimits?.extractPurchaseOrder?.windowMs ?? DEFAULT_PO_EXTRACT_RATE_LIMIT.windowMs,
     nowMs: options.rateLimits?.extractPurchaseOrder?.nowMs,
     message:
       options.rateLimits?.extractPurchaseOrder?.message ??
@@ -118,8 +119,7 @@ export function createReferenceRouter(options: ReferenceRouterOptions): Router {
       options.rateLimits?.createPurchaseOrder?.maxRequests ??
       DEFAULT_PO_CREATE_RATE_LIMIT.maxRequests,
     windowMs:
-      options.rateLimits?.createPurchaseOrder?.windowMs ??
-      DEFAULT_PO_CREATE_RATE_LIMIT.windowMs,
+      options.rateLimits?.createPurchaseOrder?.windowMs ?? DEFAULT_PO_CREATE_RATE_LIMIT.windowMs,
     nowMs: options.rateLimits?.createPurchaseOrder?.nowMs,
     message:
       options.rateLimits?.createPurchaseOrder?.message ??
@@ -128,8 +128,7 @@ export function createReferenceRouter(options: ReferenceRouterOptions): Router {
 
   const updateVendorRateLimiter = createIpRateLimiter({
     maxRequests:
-      options.rateLimits?.updateVendor?.maxRequests ??
-      DEFAULT_VENDOR_UPDATE_RATE_LIMIT.maxRequests,
+      options.rateLimits?.updateVendor?.maxRequests ?? DEFAULT_VENDOR_UPDATE_RATE_LIMIT.maxRequests,
     windowMs:
       options.rateLimits?.updateVendor?.windowMs ?? DEFAULT_VENDOR_UPDATE_RATE_LIMIT.windowMs,
     nowMs: options.rateLimits?.updateVendor?.nowMs,
@@ -140,8 +139,7 @@ export function createReferenceRouter(options: ReferenceRouterOptions): Router {
 
   const deleteVendorRateLimiter = createIpRateLimiter({
     maxRequests:
-      options.rateLimits?.deleteVendor?.maxRequests ??
-      DEFAULT_VENDOR_DELETE_RATE_LIMIT.maxRequests,
+      options.rateLimits?.deleteVendor?.maxRequests ?? DEFAULT_VENDOR_DELETE_RATE_LIMIT.maxRequests,
     windowMs:
       options.rateLimits?.deleteVendor?.windowMs ?? DEFAULT_VENDOR_DELETE_RATE_LIMIT.windowMs,
     nowMs: options.rateLimits?.deleteVendor?.nowMs,
@@ -155,8 +153,7 @@ export function createReferenceRouter(options: ReferenceRouterOptions): Router {
       options.rateLimits?.updatePurchaseOrder?.maxRequests ??
       DEFAULT_PO_UPDATE_RATE_LIMIT.maxRequests,
     windowMs:
-      options.rateLimits?.updatePurchaseOrder?.windowMs ??
-      DEFAULT_PO_UPDATE_RATE_LIMIT.windowMs,
+      options.rateLimits?.updatePurchaseOrder?.windowMs ?? DEFAULT_PO_UPDATE_RATE_LIMIT.windowMs,
     nowMs: options.rateLimits?.updatePurchaseOrder?.nowMs,
     message:
       options.rateLimits?.updatePurchaseOrder?.message ??
@@ -168,8 +165,7 @@ export function createReferenceRouter(options: ReferenceRouterOptions): Router {
       options.rateLimits?.updateSettings?.maxRequests ??
       DEFAULT_SETTINGS_UPDATE_RATE_LIMIT.maxRequests,
     windowMs:
-      options.rateLimits?.updateSettings?.windowMs ??
-      DEFAULT_SETTINGS_UPDATE_RATE_LIMIT.windowMs,
+      options.rateLimits?.updateSettings?.windowMs ?? DEFAULT_SETTINGS_UPDATE_RATE_LIMIT.windowMs,
     nowMs: options.rateLimits?.updateSettings?.nowMs,
     message:
       options.rateLimits?.updateSettings?.message ??
@@ -177,22 +173,22 @@ export function createReferenceRouter(options: ReferenceRouterOptions): Router {
   });
 
   const poUploadMiddleware = createInMemoryPdfUploadMiddleware({
-    getMaxUploadSizeMb: () => getAllSettings(db).max_upload_size_mb,
+    getMaxUploadSizeMb: async () => (await getAllSettings(db)).max_upload_size_mb,
   });
 
-  router.get('/stats', (_req, res) => {
+  router.get('/stats', async (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.status(200).json(getRunStats(db));
+    res.status(200).json(await getRunStats(db));
   });
 
-  router.get('/vendors', (_req, res) => {
+  router.get('/vendors', async (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.status(200).json(VendorsListResponseSchema.parse({ items: listVendors(db) }));
+    res.status(200).json(VendorsListResponseSchema.parse({ items: await listVendors(db) }));
   });
 
-  router.post('/vendors', createVendorRateLimiter, (req, res, next) => {
+  router.post('/vendors', createVendorRateLimiter, async (req, res, next) => {
     try {
-      const vendor = registerVendor(db, req.body);
+      const vendor = await registerVendor(db, req.body);
       res.setHeader('Cache-Control', 'no-store');
       res.status(201).json(CreateVendorResponseSchema.parse({ vendor }));
     } catch (err) {
@@ -204,10 +200,10 @@ export function createReferenceRouter(options: ReferenceRouterOptions): Router {
     }
   });
 
-  router.patch('/vendors/:id', updateVendorRateLimiter, (req, res, next) => {
+  router.patch('/vendors/:id', updateVendorRateLimiter, async (req, res, next) => {
     try {
       const vendorId = typeof req.params.id === 'string' ? req.params.id : '';
-      const vendor = updateVendor(db, vendorId, req.body);
+      const vendor = await updateVendor(db, vendorId, req.body);
       res.setHeader('Cache-Control', 'no-store');
       res.status(200).json(CreateVendorResponseSchema.parse({ vendor }));
     } catch (err) {
@@ -219,10 +215,10 @@ export function createReferenceRouter(options: ReferenceRouterOptions): Router {
     }
   });
 
-  router.delete('/vendors/:id', deleteVendorRateLimiter, (req, res, next) => {
+  router.delete('/vendors/:id', deleteVendorRateLimiter, async (req, res, next) => {
     try {
       const vendorId = typeof req.params.id === 'string' ? req.params.id : '';
-      const result = removeVendor(db, vendorId);
+      const result = await removeVendor(db, vendorId);
       res.setHeader('Cache-Control', 'no-store');
       res.status(200).json(DeleteVendorResponseSchema.parse(result));
     } catch (err) {
@@ -234,11 +230,11 @@ export function createReferenceRouter(options: ReferenceRouterOptions): Router {
     }
   });
 
-  router.get('/purchase-orders', (_req, res) => {
+  router.get('/purchase-orders', async (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.status(200).json(
       PurchaseOrdersListResponseSchema.parse({
-        items: listPurchaseOrdersWithBalances(db),
+        items: await listPurchaseOrdersWithBalances(db),
       }),
     );
   });
@@ -246,7 +242,7 @@ export function createReferenceRouter(options: ReferenceRouterOptions): Router {
   router.post(
     '/purchase-orders/extract',
     extractPoRateLimiter,
-    (req: Request, res: Response, next: NextFunction) => {
+    async (req: Request, res: Response, next: NextFunction) => {
       const contentType = req.headers['content-type'] ?? '';
       if (!contentType.toLowerCase().includes('multipart/form-data')) {
         sendApiError(
@@ -257,9 +253,9 @@ export function createReferenceRouter(options: ReferenceRouterOptions): Router {
         );
         return;
       }
-      poUploadMiddleware(req, res, next);
+      await poUploadMiddleware(req, res, next);
     },
-    (req: Request, res: Response, next: NextFunction) => {
+    async (req: Request, res: Response, next: NextFunction) => {
       if (!req.file) {
         sendApiError(
           res,
@@ -278,46 +274,48 @@ export function createReferenceRouter(options: ReferenceRouterOptions): Router {
       };
       res.once('close', handleClose);
 
-      void extractPurchaseOrderFromPdfBuffer(
-        db,
-        {
-          buffer: req.file.buffer,
-          originalFileName: req.file.originalname,
-          env: geminiEnv,
-        },
-        {
-          geminiClient: options.poExtractionGeminiClient,
-          cache: poExtractionCache,
-          timeoutMs: options.poExtractionTimeoutMs,
-          retry: options.poExtractionRetry,
-          signal: abortController.signal,
-        },
-      )
-        .then((draft) => {
-          res.off('close', handleClose);
-          if (res.writableEnded || res.destroyed) return;
-          res.setHeader('Cache-Control', 'no-store');
-          res.status(200).json(ExtractPurchaseOrderResponseSchema.parse({ draft }));
-        })
-        .catch((err: unknown) => {
-          res.off('close', handleClose);
-          if (res.writableEnded || res.destroyed) return;
-          if (err instanceof PoExtractionError) {
-            if (err.code === 'EXTRACTION_CANCELLED') {
-              res.end();
-              return;
-            }
-            sendApiError(res, err.status, err.code, err.message);
+      try {
+        const draft = await extractPurchaseOrderFromPdfBuffer(
+          db,
+          {
+            buffer: req.file.buffer,
+            originalFileName: req.file.originalname,
+            env: geminiEnv,
+          },
+          {
+            geminiClient: options.poExtractionGeminiClient,
+            cache: poExtractionCache,
+            timeoutMs: options.poExtractionTimeoutMs,
+            retry: options.poExtractionRetry,
+            signal: abortController.signal,
+          },
+        );
+        if (res.writableEnded || res.destroyed) return;
+        const file = await storePdf(db, draft.file_name, req.file.buffer);
+        res.setHeader('Cache-Control', 'no-store');
+        res
+          .status(200)
+          .json(ExtractPurchaseOrderResponseSchema.parse({ draft, uploaded_file_id: file.id }));
+      } catch (err) {
+        if (res.writableEnded || res.destroyed) return;
+        if (err instanceof PoExtractionError) {
+          if (err.code === 'EXTRACTION_CANCELLED') {
+            res.end();
             return;
           }
-          next(err);
-        });
+          sendApiError(res, err.status, err.code, err.message);
+          return;
+        }
+        next(err);
+      } finally {
+        res.off('close', handleClose);
+      }
     },
   );
 
-  router.post('/purchase-orders', createPoRateLimiter, (req, res, next) => {
+  router.post('/purchase-orders', createPoRateLimiter, async (req, res, next) => {
     try {
-      const purchaseOrder = registerPurchaseOrder(db, req.body);
+      const purchaseOrder = await registerPurchaseOrder(db, req.body);
       res.setHeader('Cache-Control', 'no-store');
       res
         .status(201)
@@ -331,9 +329,14 @@ export function createReferenceRouter(options: ReferenceRouterOptions): Router {
     }
   });
 
-  router.get('/purchase-orders/:id', (req, res) => {
+  router.get('/purchase-orders/:id/file', async (req, res) => {
+    const po = await getPurchaseOrderById(db, req.params.id);
+    await sendPdf(db, res, po?.uploaded_file_id);
+  });
+
+  router.get('/purchase-orders/:id', async (req, res) => {
     const poId = req.params.id ?? '';
-    const po = getPurchaseOrderWithBalanceById(db, poId);
+    const po = await getPurchaseOrderWithBalanceById(db, poId);
     if (!po) {
       sendApiError(res, 404, 'PO_NOT_FOUND', `Purchase order "${poId}" was not found`);
       return;
@@ -343,10 +346,10 @@ export function createReferenceRouter(options: ReferenceRouterOptions): Router {
     res.status(200).json(po);
   });
 
-  router.patch('/purchase-orders/:id', updatePoRateLimiter, (req, res, next) => {
+  router.patch('/purchase-orders/:id', updatePoRateLimiter, async (req, res, next) => {
     try {
       const poId = typeof req.params.id === 'string' ? req.params.id : '';
-      const purchaseOrder = updatePurchaseOrder(db, poId, req.body);
+      const purchaseOrder = await updatePurchaseOrder(db, poId, req.body);
       res.setHeader('Cache-Control', 'no-store');
       res
         .status(200)
@@ -360,12 +363,12 @@ export function createReferenceRouter(options: ReferenceRouterOptions): Router {
     }
   });
 
-  router.get('/settings', (_req, res) => {
+  router.get('/settings', async (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.status(200).json(SettingsResponseSchema.parse({ settings: getAllSettings(db) }));
+    res.status(200).json(SettingsResponseSchema.parse({ settings: await getAllSettings(db) }));
   });
 
-  router.patch('/settings', updateSettingsRateLimiter, (req, res, next) => {
+  router.patch('/settings', updateSettingsRateLimiter, async (req, res, next) => {
     const parsed = UpdateSettingsRequestSchema.safeParse(req.body);
     if (!parsed.success) {
       sendApiError(
@@ -379,7 +382,7 @@ export function createReferenceRouter(options: ReferenceRouterOptions): Router {
     }
 
     try {
-      const settings = updateSettingsValidated(db, parsed.data);
+      const settings = await updateSettingsValidated(db, parsed.data);
       res.setHeader('Cache-Control', 'no-store');
       res.status(200).json(SettingsResponseSchema.parse({ settings }));
     } catch (err) {

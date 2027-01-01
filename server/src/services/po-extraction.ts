@@ -16,7 +16,7 @@ import {
   PO_EXTRACTION_SYSTEM_INSTRUCTION,
   PO_EXTRACTION_VERSION,
 } from '../config/po-extraction-prompt.js';
-import type { SqliteDb } from '../db/connection.js';
+import { OWNER_ID, type Database } from '../db/connection.js';
 import { getAllSettings } from '../db/settings.repo.js';
 import { listVendors } from '../db/vendors.repo.js';
 import { normalizeCurrency, parseDeterministicDate } from '../rules/normalisation.js';
@@ -68,8 +68,8 @@ interface CachedPoExtractionEntry {
 }
 
 /**
- * Bounded FIFO in-memory cache keyed by `${sha256}:${extractionVersion}`.
- * Strictly separate from invoice SQLite `extraction_cache`.
+ * Bounded FIFO in-memory cache keyed by owner, file digest and extraction version.
+ * Strictly separate from invoice PostgreSQL `extraction_cache`.
  */
 export class BoundedPoExtractionCache {
   private readonly maxEntries: number;
@@ -80,7 +80,7 @@ export class BoundedPoExtractionCache {
   }
 
   private static makeKey(sha256: string, version: string): string {
-    return `${sha256}:${version}`;
+    return `${OWNER_ID}:${sha256}:${version}`;
   }
 
   get(sha256: string, version: string): CachedPoExtractionEntry | null {
@@ -396,7 +396,7 @@ export function buildPoExtractionDraft(params: {
  * bounded in-memory cache), and return server-parsed unambiguous suggestions without DB writes.
  */
 export async function extractPurchaseOrderFromPdfBuffer(
-  db: SqliteDb,
+  db: Database,
   params: {
     buffer: Buffer;
     originalFileName: string;
@@ -404,7 +404,7 @@ export async function extractPurchaseOrderFromPdfBuffer(
   },
   options: ExtractPoOptions = {},
 ): Promise<PurchaseOrderExtractionDraft> {
-  const settings = getAllSettings(db);
+  const settings = await getAllSettings(db);
   const displayFileName = sanitizeDisplayFilename(params.originalFileName, 'purchase-order.pdf');
 
   let validated;
@@ -582,7 +582,7 @@ export async function extractPurchaseOrderFromPdfBuffer(
     );
   }
 
-  const vendors = listVendors(db);
+  const vendors = await listVendors(db);
   return buildPoExtractionDraft({
     fileName: displayFileName,
     sha256: validated.sha256,

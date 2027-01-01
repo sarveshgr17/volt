@@ -1,5 +1,5 @@
 import type { RunRecord, StageName } from '@volt/shared';
-import type { SqliteDb } from '../db/connection.js';
+import { transaction, type Database } from '../db/connection.js';
 import { listRuns, updateRun } from '../db/runs.repo.js';
 import {
   completeStageLog,
@@ -17,16 +17,16 @@ export interface RecoverySummary {
   reenqueuedRunIds: string[];
 }
 
-function listAllRunsByStatus(
-  db: SqliteDb,
+async function listAllRunsByStatus(
+  db: Database,
   status: 'queued' | 'running',
-): RunRecord[] {
+): Promise<RunRecord[]> {
   const collected: RunRecord[] = [];
   let page = 1;
   const pageSize = 100;
 
   while (true) {
-    const result = listRuns(db, { status, page, pageSize });
+    const result = await listRuns(db, { status, page, pageSize });
     collected.push(...result.items);
     if (collected.length >= result.total || result.items.length === 0) {
       break;
@@ -40,46 +40,49 @@ function listAllRunsByStatus(
   });
 }
 
-function computeElapsedMs(startedAt: string, endedAt: string): number {
+function computeElapsedMs(startedAt: string, endedAt: string): number | null {
   const startMs = Date.parse(startedAt);
   const endMs = Date.parse(endedAt);
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) {
     return 0;
   }
-  return Math.max(0, endMs - startMs);
+  // Long outages can exceed PostgreSQL INTEGER. Preserve both timestamps.
+  return endMs - startMs > 2_147_483_647 ? null : Math.max(0, endMs - startMs);
 }
 
 /**
- * Synchronously recover persisted interrupted state on startup before accepting HTTP traffic:
+ * Recover persisted interrupted state on startup before accepting HTTP traffic:
  * 1. Mark any 'running' runs as 'failed', finalizing open running stage_logs and skipping
  *    unstarted downstream stages while preserving completed stage logs.
  * 2. Re-enqueue any 'queued' runs in oldest-first FIFO order without duplicating entries.
  */
-export function recoverInterruptedRuns(
-  db: SqliteDb,
+export async function recoverInterruptedRuns(
+  db: Database,
   queue: PipelineQueue,
   now: () => string = () => new Date().toISOString(),
-): RecoverySummary {
+): Promise<RecoverySummary> {
   const timestamp = now();
 
-  const tx = db.transaction((): RecoverySummary => {
-    const runningRuns = listAllRunsByStatus(db, 'running');
+  const { failedRunningRunIds, queuedRuns } = await transaction(db, async (db) => {
+    const runningRuns = await listAllRunsByStatus(db, 'running');
     const failedRunningRunIds: string[] = [];
 
     for (const run of runningRuns) {
-      const existingLogs = listStageLogsByRunId(db, run.id);
+      if (queue.hasRun(run.id)) continue;
+      const existingLogs = await listStageLogsByRunId(db, run.id);
       const seenStages = new Set<StageName>();
 
       for (const log of existingLogs) {
         seenStages.add(log.stage);
         if (log.status === 'running') {
-          completeStageLog(db, {
+          await completeStageLog(db, {
             runId: run.id,
             stage: log.stage,
             status: 'failed',
             output: null,
             error: INTERRUPTED_RUN_ERROR,
-            endedAt: timestamp,
+            endedAt:
+              Date.parse(timestamp) < Date.parse(log.started_at) ? log.started_at : timestamp,
             durationMs: computeElapsedMs(log.started_at, timestamp),
           });
         }
@@ -87,10 +90,10 @@ export function recoverInterruptedRuns(
 
       const remainingStages = STAGE_ORDER.filter((stage) => !seenStages.has(stage));
       if (remainingStages.length > 0) {
-        markRemainingStagesSkipped(db, run.id, remainingStages, timestamp);
+        await markRemainingStagesSkipped(db, run.id, remainingStages, timestamp);
       }
 
-      updateRun(db, run.id, {
+      await updateRun(db, run.id, {
         status: 'failed',
         decision: null,
         risk_score: null,
@@ -103,19 +106,10 @@ export function recoverInterruptedRuns(
       failedRunningRunIds.push(run.id);
     }
 
-    const queuedRuns = listAllRunsByStatus(db, 'queued');
-    const reenqueuedRunIds: string[] = [];
-    for (const run of queuedRuns) {
-      if (queue.enqueue(run.id)) {
-        reenqueuedRunIds.push(run.id);
-      }
-    }
-
-    return {
-      failedRunningRunIds,
-      reenqueuedRunIds,
-    };
+    const queuedRuns = await listAllRunsByStatus(db, 'queued');
+    return { failedRunningRunIds, queuedRuns };
   });
 
-  return tx();
+  const reenqueuedRunIds = queuedRuns.map((run) => run.id).filter((id) => queue.enqueue(id));
+  return { failedRunningRunIds, reenqueuedRunIds };
 }

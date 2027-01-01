@@ -1,7 +1,7 @@
 import { ExtractedInvoiceSchema } from '@volt/shared';
 import { z } from 'zod';
 
-export const EXTRACTION_VERSION = 'v1';
+export const EXTRACTION_VERSION = 'invoice-v1';
 
 export const EXTRACTION_SYSTEM_INSTRUCTION = `You are a high-precision Accounts Payable invoice field extractor.
 Extract only fields that are explicitly printed on the invoice PDF and return valid JSON conforming to the provided schema.

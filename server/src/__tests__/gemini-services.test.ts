@@ -1,6 +1,5 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { testDatabaseUrl } from './postgres.js';
 import { ApiError } from '@google/genai';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ExtractedInvoice } from '@volt/shared';
@@ -13,7 +12,7 @@ import {
   buildExtractionJsonSchema,
   EXTRACTION_VERSION,
 } from '../config/extraction-prompt.js';
-import { openDatabase, type SqliteDb } from '../db/connection.js';
+import { openDatabase, type DbPool } from '../db/connection.js';
 import { getCachedExtraction, putCachedExtraction } from '../db/extraction-cache.repo.js';
 import { runMigrations } from '../db/migrations.js';
 import { SEED_PURCHASE_ORDERS, SEED_VENDORS } from '../db/seed-data.js';
@@ -61,39 +60,38 @@ function makeValidExtracted(overrides: Partial<ExtractedInvoice> = {}): Extracte
   };
 }
 
-describe('Gemini extraction, retry, and explanation services', () => {
-  const tempDirs: string[] = [];
-  const dbs: SqliteDb[] = [];
+function testDigest(label: string): string {
+  return createHash('sha256').update(label).digest('hex');
+}
 
-  function createSeededDb(): SqliteDb {
-    const dir = mkdtempSync(path.join(tmpdir(), 'volt-p4-gemini-'));
-    tempDirs.push(dir);
-    const db = openDatabase(path.join(dir, 'app.db'));
+describe('Gemini extraction, retry, and explanation services', () => {
+  const dbs: DbPool[] = [];
+
+  async function createSeededDb(): Promise<DbPool> {
+    const db = openDatabase(await testDatabaseUrl());
     dbs.push(db);
-    runMigrations(db);
-    seedReferenceData(db);
+    await runMigrations(db);
+    await seedReferenceData(db);
     return db;
   }
 
-  afterEach(() => {
+  afterEach(async () => {
     for (const db of dbs.splice(0)) {
-      db.close();
-    }
-    for (const dir of tempDirs.splice(0)) {
-      rmSync(dir, { recursive: true, force: true });
+      await db.end();
     }
   });
 
   it('uses extraction_cache when hit and populates cache on primary model success', async () => {
-    const db = createSeededDb();
+    const db = await createSeededDb();
     const env = loadEnv({
+      DATABASE_URL: "postgresql://localhost/volt_test",
       GEMINI_API_KEY: 'test-secret-api-key',
       GEMINI_MODEL: 'gemini-primary-test',
       GEMINI_FALLBACK_MODEL: 'gemini-fallback-test',
     });
 
     const samplePdf = Buffer.from('%PDF-1.4 sample payload', 'utf8');
-    const hash = 'abc123hash';
+    const hash = testDigest('abc123hash');
     const expected = makeValidExtracted();
 
     const calls: GeminiGenerateContentRequest[] = [];
@@ -120,7 +118,7 @@ describe('Gemini extraction, retry, and explanation services', () => {
     ).toBeUndefined();
 
     // Cached entry should bypass Gemini completely on second call
-    const cached = getCachedExtraction(db, hash, EXTRACTION_VERSION);
+    const cached = await getCachedExtraction(db, hash, EXTRACTION_VERSION);
     expect(cached?.extracted_json).toEqual(expected);
 
     const second = await extractInvoiceWithGemini(db, samplePdf, hash, env, {
@@ -134,8 +132,9 @@ describe('Gemini extraction, retry, and explanation services', () => {
   });
 
   it('retries once with validation error feedback on malformed output and throws ExtractionError after retry exhaustion', async () => {
-    const db = createSeededDb();
+    const db = await createSeededDb();
     const env = loadEnv({
+      DATABASE_URL: "postgresql://localhost/volt_test",
       GEMINI_API_KEY: 'test-secret-api-key',
       GEMINI_MODEL: 'gemini-primary-test',
       GEMINI_FALLBACK_MODEL: 'gemini-fallback-test',
@@ -160,7 +159,7 @@ describe('Gemini extraction, retry, and explanation services', () => {
     const recovered = await extractInvoiceWithGemini(
       db,
       Buffer.from('%PDF-1.4 retry'),
-      'hash-retry-ok',
+      testDigest('hash-retry-ok'),
       env,
       { geminiClient: recoveringClient },
     );
@@ -178,7 +177,7 @@ describe('Gemini extraction, retry, and explanation services', () => {
     };
 
     await expect(
-      extractInvoiceWithGemini(db, Buffer.from('%PDF-1.4 bad'), 'hash-bad-json', env, {
+      extractInvoiceWithGemini(db, Buffer.from('%PDF-1.4 bad'), testDigest('hash-bad-json'), env, {
         geminiClient: alwaysMalformedClient,
       }),
     ).rejects.toThrowError(ExtractionError);
@@ -186,8 +185,9 @@ describe('Gemini extraction, retry, and explanation services', () => {
   });
 
   it('falls back on 429, 5xx, and timeouts; fails fast on non-retryable 4xx without leaking secrets', async () => {
-    const db = createSeededDb();
+    const db = await createSeededDb();
     const env = loadEnv({
+      DATABASE_URL: "postgresql://localhost/volt_test",
       GEMINI_API_KEY: 'secret-value-never-leak',
       GEMINI_MODEL: 'gemini-primary-test',
       GEMINI_FALLBACK_MODEL: 'gemini-fallback-test',
@@ -209,7 +209,7 @@ describe('Gemini extraction, retry, and explanation services', () => {
     const after429 = await extractInvoiceWithGemini(
       db,
       Buffer.from('%PDF-1.4 429'),
-      'hash-429',
+      testDigest('hash-429'),
       env,
       { geminiClient: rateLimitClient },
     );
@@ -233,7 +233,7 @@ describe('Gemini extraction, retry, and explanation services', () => {
     const after503 = await extractInvoiceWithGemini(
       db,
       Buffer.from('%PDF-1.4 503'),
-      'hash-503',
+      testDigest('hash-503'),
       env,
       { geminiClient: serverErrClient },
     );
@@ -251,7 +251,7 @@ describe('Gemini extraction, retry, and explanation services', () => {
       },
     };
     await expect(
-      extractInvoiceWithGemini(db, Buffer.from('%PDF-1.4 to'), 'hash-timeout', env, {
+      extractInvoiceWithGemini(db, Buffer.from('%PDF-1.4 to'), testDigest('hash-timeout'), env, {
         geminiClient: timeoutClient,
       }),
     ).rejects.toThrowError(ExtractionError);
@@ -268,7 +268,7 @@ describe('Gemini extraction, retry, and explanation services', () => {
       },
     };
     try {
-      await extractInvoiceWithGemini(db, Buffer.from('%PDF-1.4 400'), 'hash-400', env, {
+      await extractInvoiceWithGemini(db, Buffer.from('%PDF-1.4 400'), testDigest('hash-400'), env, {
         geminiClient: badKeyClient,
       });
       expect.unreachable('Expected ExtractionError');
@@ -279,18 +279,19 @@ describe('Gemini extraction, retry, and explanation services', () => {
     expect(nonRetryCalls).toEqual(['gemini-primary-test']);
 
     // Pre-existing cache entry still untouched on other hash
-    putCachedExtraction(db, {
-      file_hash: 'pre-existing',
+    await putCachedExtraction(db, {
+      file_hash: testDigest('pre-existing'),
       extraction_version: EXTRACTION_VERSION,
       model: 'cached-model',
       extracted_json: valid,
       created_at: '2026-11-28T00:00:00.000Z',
     });
-    expect(getCachedExtraction(db, 'pre-existing', EXTRACTION_VERSION)?.model).toBe('cached-model');
+    expect((await getCachedExtraction(db, testDigest('pre-existing'), EXTRACTION_VERSION))?.model).toBe('cached-model');
   });
 
   it('generates structured-only explanations and falls back deterministically with all required context', async () => {
     const env = loadEnv({
+      DATABASE_URL: "postgresql://localhost/volt_test",
       GEMINI_API_KEY: 'super-secret-gemini-key',
       GEMINI_MODEL: 'gemini-primary-test',
       GEMINI_FALLBACK_MODEL: 'gemini-fallback-test',
@@ -429,24 +430,19 @@ describe('Gemini extraction, retry, and explanation services', () => {
     });
   }
 
-  function setupServerDb(envOverrides: Record<string, string> = {}) {
-    const tempDir = mkdtempSync(path.join(tmpdir(), 'volt-gemini-retry-'));
-    tempDirs.push(tempDir);
-    const uploadDir = path.join(tempDir, 'uploads');
-    mkdirSync(uploadDir, { recursive: true });
-    const dbPath = path.join(tempDir, 'app.db');
-    const db = openDatabase(dbPath);
+  async function setupServerDb(envOverrides: Record<string, string> = {}) {
+    const dbUrl = await testDatabaseUrl();
+    const db = openDatabase(dbUrl);
     dbs.push(db);
-    runMigrations(db);
-    seedReferenceData(db);
+    await runMigrations(db);
+    await seedReferenceData(db);
     const env = loadEnv({
-      DATABASE_PATH: dbPath,
-      UPLOAD_DIR: uploadDir,
+      DATABASE_URL: dbUrl,
       DEMO_MODE: 'true',
       GEMINI_API_KEY: 'test-key-never-leak',
       ...envOverrides,
     });
-    return { tempDir, uploadDir, db, env };
+    return { db, env };
   }
 
   it('strips nested schema defaults recursively and parses markdown-fenced JSON extraction responses', async () => {
@@ -456,7 +452,7 @@ describe('Gemini extraction, retry, and explanation services', () => {
     expect(serializedSchema).not.toContain('"$schema"');
     expect(serializedSchema).not.toContain('"default"');
 
-    const { db, env } = setupServerDb();
+    const { db, env } = await setupServerDb();
     const expected = makeRetryBaseExtracted();
     const client: GeminiTextClient = {
       generateContent: () =>
@@ -466,7 +462,7 @@ describe('Gemini extraction, retry, and explanation services', () => {
     const res = await extractInvoiceWithGemini(
       db,
       Buffer.from('%PDF-1.4 fenced'),
-      'hash-fenced',
+      testDigest('hash-fenced'),
       env,
       { geminiClient: client },
     );
@@ -541,7 +537,7 @@ describe('Gemini extraction, retry, and explanation services', () => {
     expect(computeGeminiRetryDelayMs(0, { baseDelayMs: 0, maxDelayMs: 2_000 })).toBe(0);
 
     // Identical primary and fallback models -> delayed retry using bounded backoff
-    const { db, env } = setupServerDb({
+    const { db, env } = await setupServerDb({
       GEMINI_MODEL: 'gemini-shared-model',
       GEMINI_FALLBACK_MODEL: 'gemini-shared-model',
     });
@@ -561,7 +557,7 @@ describe('Gemini extraction, retry, and explanation services', () => {
     const delayedRes = await extractInvoiceWithGemini(
       db,
       Buffer.from('%PDF-1.4 delayed-retry'),
-      'hash-delayed-retry',
+      testDigest('hash-delayed-retry'),
       env,
       {
         geminiClient: sameModelRecoverClient,
@@ -585,7 +581,7 @@ describe('Gemini extraction, retry, and explanation services', () => {
       generateContent: () => Promise.reject(new ApiError({ status: 503, message: 'Overloaded' })),
     };
     await expect(
-      extractInvoiceWithGemini(db, Buffer.from('%PDF-1.4 fail-both'), 'hash-fail-both', env, {
+      extractInvoiceWithGemini(db, Buffer.from('%PDF-1.4 fail-both'), testDigest('hash-fail-both'), env, {
         geminiClient: always503Client,
         retry: {
           baseDelayMs: 400,
@@ -610,7 +606,7 @@ describe('Gemini extraction, retry, and explanation services', () => {
       },
     };
     await expect(
-      extractInvoiceWithGemini(db, Buffer.from('%PDF-1.4 400'), 'hash-non-retry', env, {
+      extractInvoiceWithGemini(db, Buffer.from('%PDF-1.4 400'), testDigest('hash-non-retry'), env, {
         geminiClient: nonRetryClient,
         retry: {
           baseDelayMs: 500,
